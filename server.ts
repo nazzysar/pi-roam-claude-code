@@ -65,8 +65,9 @@ import { canonicalModelId, type DiscoveredClaudeModel, modelFromDiscovery } from
 import { ClaudeMachine, ClaudeModels, CliStatus, UsageReading } from "./contract.ts";
 import { sweepRunFolders } from "./folders.ts";
 import { messages } from "./messages.ts";
-import { knowAnthropic, UsageReports, withRow } from "./own.ts";
+import { knowAnthropic, UsageMeterProviders, UsageReports, UsageSnapshot, withRow } from "./own.ts";
 import { claudePlugin } from "./plugin.ts";
+import { usageMeterReport } from "./usage.ts";
 
 const CHECK_MS = 4 * 60 * 60 * 1000;
 /** After a check that got no answer. */
@@ -314,6 +315,13 @@ function serveCli(host: FacetHost<PiRoamPrincipal>): void {
 				},
 			},
 		]);
+		self.contribute(UsageMeterProviders, [
+			{
+				kind: ClaudeModels.name,
+				name: "Claude Code",
+				read: () => usageMeterReport(found.value.status, usage.value),
+			},
+		]);
 		self.open(
 			async (ctx) => {
 				ctx.abortSignal?.addEventListener("abort", () => ended.abort(ctx.abortSignal?.reason), { once: true });
@@ -415,6 +423,16 @@ export default defineFacet((host, self) => {
 		(_params, _principal, _admitted, self) => {
 			const cli = self.get(Cli, {});
 			return { report: (reading, ctx) => cli.report(reading, ctx) };
+		},
+		{ admit: admitUsing },
+	);
+	host.serve(
+		UsageSnapshot,
+		(_params, _principal, _admitted, self) => {
+			const cli = self.get(Cli, {});
+			return {
+				read: async () => ({ status: cli.status.value, usage: cli.usage.value }),
+			};
 		},
 		{ admit: admitUsing },
 	);

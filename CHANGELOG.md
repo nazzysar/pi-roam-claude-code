@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.2.0]
+
+- Report Claude Code's 5-hour and weekly plan limits to `nazzysar.usage` through the optional `nazzysar.usage.providers` (v1) server and worker registry (supports both Global and session-scoped providers; inert when `nazzysar.usage` is absent).
+
 ## [0.1.0]
 
 - Initial standalone release of `nazzysar.claude-code` for Pi Roam 1.12+, inspired by `HazAT/ultimate`'s `claude-code` plugin and `earendil-works/pi-claude-code`.

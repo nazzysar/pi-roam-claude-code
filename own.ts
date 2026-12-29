@@ -3,17 +3,21 @@ import {
 	type Api,
 	arr,
 	bool,
+	type Context,
 	EpochMs,
 	type Model,
 	method,
 	num,
 	obj,
+	plugin,
 	type Provider,
 	Server,
 	str,
 } from "@earendil-works/pi-roam/v1";
 import { type DiscoveredClaudeModel, setAnthropicModels } from "./cli/model-catalog.ts";
+import { CliStatus, UsageReading } from "./contract.ts";
 import { claudePlugin } from "./plugin.ts";
+import type { UsageMeterReport } from "./usage.ts";
 
 /** Gives the CLI adapter pi-ai's Anthropic models, for their names, limits and prices. */
 export function knowAnthropic(provider: Provider | undefined): void {
@@ -52,3 +56,27 @@ export const UsageReports = claudePlugin.remote("usage-reports", {
 	admission: obj({}),
 	methods: { report: method(Reported) },
 });
+
+/**
+ * Where a session's worker reads the server's latest CLI status and usage reading for optional
+ * usage meters when a Claude Code provider is scoped to that session.
+ */
+export const UsageSnapshot = claudePlugin.remote("usage-snapshot", {
+	version: 1,
+	params: {},
+	hostAddress: () => Server(),
+	admission: obj({}),
+	methods: { read: method(obj({}), obj({ status: CliStatus, usage: UsageReading })) },
+});
+
+/** Optional contribution contract for `nazzysar.usage`'s `providers` registry (v1); inert when absent. */
+export type UsageMeterContribution = {
+	readonly kind: string;
+	readonly name: string;
+	readonly read: (ctx: Context) => Promise<UsageMeterReport | null> | UsageMeterReport | null;
+};
+
+export const UsageMeterProviders = plugin("nazzysar.usage").registry<
+	readonly UsageMeterContribution[],
+	unknown
+>("providers", { version: 1 });

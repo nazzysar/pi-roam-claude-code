@@ -42,7 +42,7 @@ import { ClaudeMachine, ClaudeModels } from "../contract.ts";
 import { messages } from "../messages.ts";
 import { rowOf, withRow } from "../own.ts";
 import { offered } from "../server.ts";
-import { readingOf, standing } from "../usage.ts";
+import { readingOf, standing, usageMeterReport } from "../usage.ts";
 
 const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const FAKE_CLAUDE = join(TEST_DIR, "fake-claude.mjs");
@@ -603,6 +603,66 @@ describe("usage reporting & folders", () => {
 
 		assert.equal(messages.message("kindTitle").key, "kindTitle");
 		assert.equal(messages.translations.length >= 2, true);
+	});
+
+	it("formats 5h/weekly usage and status states for the optional Usage meter", () => {
+		const now = 1_800_000_000_000;
+		const readyMax = { state: "ready" as const, plan: "max", variables: [] };
+
+		assert.deepEqual(
+			usageMeterReport(readyMax, { at: NO_TIME, windows: [] }, now),
+			{
+				plan: "Max",
+				error: "",
+				note: "Limits appear after the first Claude Code reply.",
+				bars: [],
+			},
+		);
+
+		// API billing (no plan, no reading) is omitted from the meter.
+		assert.equal(
+			usageMeterReport({ state: "ready", plan: "", variables: [] }, { at: NO_TIME, windows: [] }, now),
+			null,
+		);
+
+		const report = usageMeterReport(
+			readyMax,
+			{
+				at: epochOf(now - 3 * 60_000),
+				windows: [
+					{ name: "five_hour", used: 0.42, reached: false, resetsAt: epochOf(now + 3_600_000) },
+					{ name: "seven_day", used: 1, reached: true, resetsAt: epochOf(now + 86_400_000) },
+					{ name: "seven_day_sonnet", used: 0.7, reached: false, resetsAt: epochOf(now - 1_000) },
+				],
+			},
+			now,
+		);
+		assert.ok(report);
+		assert.equal(report.plan, "Max");
+		assert.equal(report.error, "");
+		assert.equal(report.note, "Reported 3m ago · updates on each reply");
+		assert.deepEqual(report.bars, [
+			{ label: "5h", remaining: 58, reset: now + 3_600_000 },
+			{ label: "Weekly", remaining: 0, reset: now + 86_400_000, detail: "Limit reached" },
+			{ label: "Weekly · Sonnet", remaining: 100, reset: 0, detail: "Has reset · updates on next reply" },
+		]);
+
+		assert.match(
+			usageMeterReport({ state: "loggedOut", plan: "", variables: [] }, { at: NO_TIME, windows: [] }, now)!.error,
+			/claude auth login/,
+		);
+		assert.match(
+			usageMeterReport({ state: "missing", plan: "", variables: [] }, { at: NO_TIME, windows: [] }, now)!.error,
+			/not found/,
+		);
+		assert.match(
+			usageMeterReport(
+				{ state: "conflict", plan: "", variables: ["ANTHROPIC_BASE_URL"] },
+				{ at: NO_TIME, windows: [] },
+				now,
+			)!.error,
+			/ANTHROPIC_BASE_URL/,
+		);
 	});
 });
 

@@ -38,6 +38,7 @@ Owners may also inspect `nazzysar.claude-code.machine` (`ClaudeMachine`) before 
 ## Extension points
 
 - Implements `pi.providers.model-provider` (`ClaudeModels`), so Pi Roam's native model picker, session harness, and third-party provider UI plugins (such as `nazzysar.model-visibility`) work without custom integration.
+- Contributes normalized 5-hour and weekly plan limits to `nazzysar.usage`'s optional `nazzysar.usage.providers` (v1) registry on both server (Global providers) and worker (session-scoped providers). Inert when `nazzysar.usage` is not installed.
 - Exposes `ClaudeModels` (`cli`, `usage`, `about`, `command`) and `ClaudeMachine` in `./contract` (`contract.ts`) for other plugins to read status or usage readings.
 
 ## Verification

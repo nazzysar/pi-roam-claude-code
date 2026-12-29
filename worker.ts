@@ -1,5 +1,11 @@
 // Claude Code's requests on a session's worker: each goes through a `claude` process of this worker.
-import { BACKGROUND_CONTEXT, contribute, defineFacet, type Provider } from "@earendil-works/pi-roam/v1";
+import {
+	BACKGROUND_CONTEXT,
+	contribute,
+	defineFacet,
+	type Provider,
+	withAbortSignal,
+} from "@earendil-works/pi-roam/v1";
 import { createProvider, loadProvider, WorkerRuntime } from "@earendil-works/pi-roam/v1/worker";
 import { thingHarness } from "@earendil-works/pi-roam/v1/worker/harness";
 import { ModelProviderCode } from "@earendil-works/pi-roam/v1/worker/providers";
@@ -9,9 +15,9 @@ import { API_ID, modelFromDiscovery, PROVIDER_ID } from "./cli/model-catalog.ts"
 import { streamClaudeCode } from "./cli/stream.ts";
 import { ClaudeModels } from "./contract.ts";
 import { sweepRunFolders } from "./folders.ts";
-import { knowAnthropic, rowOf, UsageReports } from "./own.ts";
+import { knowAnthropic, rowOf, UsageMeterProviders, UsageReports, UsageSnapshot } from "./own.ts";
 import { claudePlugin } from "./plugin.ts";
-import { readingOf } from "./usage.ts";
+import { readingOf, usageMeterReport } from "./usage.ts";
 
 export default defineFacet((host, self) => {
 	thingHarness(self, ClaudeModels);
@@ -29,6 +35,23 @@ export default defineFacet((host, self) => {
 			},
 		);
 	});
+	self.contribute(UsageMeterProviders, [
+		{
+			kind: ClaudeModels.name,
+			name: "Claude Code",
+			read: async (ctx) => {
+				if (worker === undefined) return null;
+				const rootContext = ctx.abortSignal
+					? withAbortSignal(ctx.abortSignal, BACKGROUND_CONTEXT)
+					: BACKGROUND_CONTEXT;
+				const snapshot = await worker.host.root(
+					async (rootCtx) => (await rootCtx.get(UsageSnapshot, {})).read({}, rootCtx),
+					rootContext,
+				);
+				return usageMeterReport(snapshot.status, snapshot.usage);
+			},
+		},
+	]);
 	/** Tells the server the usage an answer came with. One that gets lost is made good by the next answer's. */
 	const report = (info: RateLimitInfo) => {
 		const reading = readingOf(info);
