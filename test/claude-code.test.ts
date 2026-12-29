@@ -730,6 +730,27 @@ describe("effort per message", () => {
 		assert.deepEqual(kept, initialSystemMessages);
 	});
 
+	it("keeps Claude Code's reminders only before answers from versions that sent them", () => {
+		const reply = { role: "assistant", content: text("reply"), stopReason: "stop", timestamp: 1 } as unknown as Message;
+		const frames = prepareFrames([user("one"), reply, user("two"), reply, user("three")]);
+		const reminder = { role: "system", content: "The user hasn't heard from you in a while." };
+		const answer = { role: "assistant", content: text("reply") };
+		const said = (value: string) => ({ role: "user", content: text(value) });
+		const messages = [first, environment("medium"), answer, said("two"), reminder, answer, said("three"), reminder];
+		const sent = (carriedSystemMessages: Array<Record<string, unknown>[] | undefined>) => {
+			const { body } = rewriteInitialRequest(Buffer.from(JSON.stringify({ messages })), frames, {
+				initialSystemMessages: [environment("medium")],
+				carriedSystemMessages,
+				effort: "medium",
+			});
+			return (JSON.parse(body.toString("utf8")) as Sent).messages;
+		};
+		const old = sent([undefined, undefined]);
+		assert.deepEqual(old.map(({ role }) => role), ["user", "system", "assistant", "user", "system", "assistant", "user"]);
+		assert.deepEqual(old[4], reminder);
+		assert.deepEqual(sent([[], []]).map(({ role }) => role), ["user", "system", "assistant", "user", "assistant", "user"]);
+	});
+
 	it("keeps the top-level effort fixed and lets the API drop thinking whose history changed", () => {
 		setAnthropicModels(BUILTIN_FIXTURES);
 		const caps = resolveModelCapabilities("claude-opus-5-6", OPUS);

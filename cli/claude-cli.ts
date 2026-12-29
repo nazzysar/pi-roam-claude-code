@@ -19,7 +19,7 @@ import {
   type NativeResult,
   type NativeUsage,
 } from "./native-types.ts";
-import type { CarriedSystemMessage, NativeSystemInjection, ToolManifestEntry } from "./transcript.ts";
+import type { CarriedSystemMessages, NativeSystemInjection, ToolManifestEntry } from "./transcript.ts";
 import { TurnRelay } from "./turn-relay.ts";
 
 export const INSTALL_HINT =
@@ -66,7 +66,7 @@ export interface RunClaudeInput {
   /** Native system messages Claude Code injected immediately after that user message. */
   initialSystemMessages?: unknown[];
   /** The plugin's own system messages of earlier turns, which stay where they were sent. */
-  carriedSystemMessages?: CarriedSystemMessage[];
+  carriedSystemMessages?: CarriedSystemMessages;
   /** The effort asked for; none for a model without it, or that doesn't think. */
   effort?: EffortLevel;
   /** Whether the model takes effort per message. One Claude Code itself marks does too. */
@@ -1054,19 +1054,37 @@ function dateReminderText(block: unknown): string | undefined {
 
 /**
  * The conversation without the system messages Claude Code adds past the leading block, and the newest date among them.
- * It puts them where its own request ends (a date reminder, a hint after tool results) and leaves them out or elsewhere
- * in the next one. The plugin keeps only a new date, and places that itself, once (`rewriteInitialRequest`).
+ * Some it keeps in its history (a reminder to report progress), some it sends once (a hint after tool results) or moves
+ * (the date), so the plugin sends none but a new date, which it places itself, once (`rewriteInitialRequest`). Before an
+ * answer from before that was recorded (`carried`), they stay: its thinking, and all after it, was signed with them.
  */
-function withoutLaterReminders(messages: NativeRequestMessage[]): {
-  messages: NativeRequestMessage[];
-  newestDate: string | undefined;
-} {
-  const later = messages.filter((message) => message.role === "system");
-  const blocks = later.flatMap(({ content }) => (typeof content === "string" ? [{ type: "text", text: content }] : content));
-  return {
-    messages: messages.filter((message) => message.role !== "system"),
-    newestDate: blocks.map(dateReminderText).findLast((date) => date !== undefined),
-  };
+function withoutLaterReminders(
+  messages: NativeRequestMessage[],
+  leadingText: string,
+  carried: CarriedSystemMessages,
+): { messages: NativeRequestMessage[]; newestDate: string | undefined } {
+  const output: NativeRequestMessage[] = [];
+  let pending: NativeRequestMessage[] = [];
+  let newestDate: string | undefined;
+  let answer = 0;
+  for (const message of messages) {
+    if (message.role === "system") {
+      const { content } = message;
+      const blocks: unknown[] = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : [];
+      const dates = blocks.map(dateReminderText).filter((date) => date !== undefined);
+      newestDate = dates.at(-1) ?? newestDate;
+      const text = contentText(content);
+      if (dates.length === 0 && text && !leadingText.includes(text)) pending.push(...withoutEffort(message));
+      continue;
+    }
+    if (message.role === "assistant") {
+      if (carried[answer] === undefined) output.push(...pending);
+      answer += 1;
+      pending = [];
+    }
+    output.push(message);
+  }
+  return { messages: output, newestDate };
 }
 
 /** Whether the newest user message says something new: one with only tool results continues the turn before it. */
@@ -1106,7 +1124,7 @@ function withoutEffort(message: NativeRequestMessage): NativeRequestMessage[] {
 export interface RewriteOptions {
   initialSystemMessages?: unknown[];
   nativeSystemInjections?: NativeSystemInjection[];
-  carriedSystemMessages?: CarriedSystemMessage[];
+  carriedSystemMessages?: CarriedSystemMessages;
   effort?: EffortLevel;
   effortMarkers?: boolean;
   onRebuild?: (reason: string) => void;
@@ -1184,17 +1202,18 @@ export function rewriteInitialRequest(
     leading = leading.flatMap(withoutEffort);
   }
   const snapshot = initialSystemMessages ?? (leading.length ? structuredClone(leading) : undefined);
-  const later = withoutLaterReminders(messages!.slice(leadingEnd));
+  const recorded = options.carriedSystemMessages ?? [];
+  const leadingText = leadingSystemText([messages![0]!, ...leading]);
+  const later = withoutLaterReminders(messages!.slice(leadingEnd), leadingText, recorded);
   messages = [messages![0]!, ...leading, ...later.messages];
 
-  const carried = (options.carriedSystemMessages ?? []).flatMap(({ beforeAssistant, message }) =>
-    (marks ? [message as NativeRequestMessage] : withoutEffort(message as NativeRequestMessage)).map((kept) => ({
-      beforeAssistant,
-      message: kept,
-    })),
+  const carried = recorded.flatMap((sent, beforeAssistant) =>
+    ((sent ?? []) as NativeRequestMessage[])
+      .flatMap((message) => (marks ? [message] : withoutEffort(message)))
+      .map((message) => ({ beforeAssistant, message })),
   );
   const preceding: NativeRequestMessage[] = [];
-  const knownDates = [leadingSystemText(messages), ...carried.map(({ message }) => contentText(message.content))];
+  const knownDates = [leadingText, ...carried.map(({ message }) => contentText(message.content))];
   const latestDate = knownDates.findLast((text) => text.includes("Today's date is "));
   if (later.newestDate && !latestDate?.includes(later.newestDate)) {
     preceding.push({ role: "system", content: [{ type: "text", text: later.newestDate }] });

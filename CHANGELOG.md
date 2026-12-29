@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.2.2]
+
+- Fixed 0.2.1 dropping saved thinking in sessions begun on an older version: Claude Code's own reminders in the middle of a long tool run (such as to report progress) were left out, which invalidated all thinking signed after them. They now stay before answers from versions that sent them; newer answers record what was sent before them.
+
 ## [0.2.1]
 
 - Fixed Pi's thinking level being ignored on models that take effort per message (Claude 5.5 and 5.6, Fable 5.1 and later): Claude Code marked its own effort (`medium`, or `high` on Fable 5.1), which outranks the top-level value the plugin set. The plugin now marks the level asked for, appends a new marker when it changes, and keeps the top-level value fixed so that a change no longer alters the cached prompt. Between tool calls a new level waits for the next user message.

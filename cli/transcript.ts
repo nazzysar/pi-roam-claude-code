@@ -46,12 +46,11 @@ export interface NativeSystemInjection {
   content: Array<Record<string, unknown>>;
 }
 
-/** A system message the plugin sent right before an answer, which later requests keep there. */
-export interface CarriedSystemMessage {
-  /** Zero-based ordinal of that answer among those that are replayed. */
-  beforeAssistant: number;
-  message: Record<string, unknown>;
-}
+/**
+ * For each replayed answer, the system messages the plugin sent right before it, which later requests keep there.
+ * `undefined`: not recorded, as before 0.2.1, which sent Claude Code's own there.
+ */
+export type CarriedSystemMessages = Array<Record<string, unknown>[] | undefined>;
 
 export interface NativeTranscriptPlan {
   requestTools: Array<Record<string, unknown>>;
@@ -217,17 +216,12 @@ export function getInitialSystemMessages(messages: Message[]): unknown[] | undef
  * The plugin's own system messages of earlier turns, each before the answer it was sent for. A model with preserved
  * thinking refuses or drops thinking once anything before it is added, moved or removed.
  */
-export function getCarriedSystemMessages(messages: Message[]): CarriedSystemMessage[] {
-  const carried: CarriedSystemMessage[] = [];
-  let beforeAssistant = 0;
-  for (const message of messages) {
-    if (message.role !== "assistant" || assistantContent(message).length === 0) continue;
-    for (const system of replayCarrier(message)?.precedingSystemMessages ?? []) {
-      carried.push({ beforeAssistant, message: clone(system) });
-    }
-    beforeAssistant += 1;
-  }
-  return carried;
+export function getCarriedSystemMessages(messages: Message[]): CarriedSystemMessages {
+  return messages.flatMap((message) =>
+    message.role === "assistant" && assistantContent(message).length > 0
+      ? [clone(replayCarrier(message)?.precedingSystemMessages)]
+      : [],
+  );
 }
 
 function projectionsEqual(left: AssistantProjection, right: AssistantProjection): boolean {
@@ -591,7 +585,7 @@ export function makeReplayDiagnostic(
         message: clone(message),
         projection: assistantProjection(output),
         ...(initialSystemMessages ? { initialSystemMessages: clone(initialSystemMessages) } : {}),
-        ...(precedingSystemMessages?.length ? { precedingSystemMessages: clone(precedingSystemMessages) } : {}),
+        ...(precedingSystemMessages ? { precedingSystemMessages: clone(precedingSystemMessages) } : {}),
       },
     },
   };
