@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1]
+
+- Fixed Pi's thinking level being ignored on models that take effort per message (Claude 5.5 and 5.6, Fable 5.1 and later): Claude Code marked its own effort (`medium`, or `high` on Fable 5.1), which outranks the top-level value the plugin set. The plugin now marks the level asked for, appends a new marker when it changes, and keeps the top-level value fixed so that a change no longer alters the cached prompt. Between tool calls a new level waits for the next user message.
+- Fixed earlier messages changing between requests, which models with preserved thinking refuse: a new day's date reminder now stays where it was first sent, and Claude Code's one-request hints after tool results are left out.
+- Thinking whose history did change (Pi's compaction, a hook) is dropped by the API (`block_binding`) instead of failing every later request, and reported as an `anthropic_input_transformations` diagnostic.
+- An answer's `providerThinkingLevel` is the effort it was given at, not the level asked for.
+
 ## [0.2.0]
 
 - Report Claude Code's 5-hour and weekly plan limits to `nazzysar.usage` through the optional `nazzysar.usage.providers` (v1) server and worker registry (supports both Global and session-scoped providers; inert when `nazzysar.usage` is absent).

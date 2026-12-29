@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // A stand-in for the `claude` command: no login, no network. `FAKE_CLAUDE` is a folder: `state` says how it behaves
 // (logged in unless `out`, `broken`, or `hangs`), `calls` gets a line per start. It speaks what the plugin uses of the
-// command's protocol, and sends each turn's request to `ANTHROPIC_BASE_URL` as the command does, where the plugin's relay is.
+// command's protocol (with `FAKE_CLAUDE_DATE`, also its own environment message, effort and date reminder), and sends each turn's request to `ANTHROPIC_BASE_URL` as the command does, where the plugin's relay is.
 import { appendFileSync, readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
@@ -233,13 +233,27 @@ function relayedHistory() {
 	return asSent(loses ? history.toSpliced(answer, 1) : history);
 }
 
+/** As the command adds them: its environment with its own effort after the first message, the date as it is now last. */
+function withEnvironment(messages) {
+	const date = process.env.FAKE_CLAUDE_DATE;
+	if (date === undefined) return messages;
+	const text = (text) => [{ type: "text", text }];
+	const environment = { role: "system", content: text("# Environment\n\nToday's date is 2026-12-29."), output_config: { effort: "medium" } };
+	const reminder = { role: "system", content: text(`Today's date is ${date}.`) };
+	// A hint of one request only, as the command gives some models after tool results.
+	const hint = messages.at(-1).content.some(({ type }) => type === "tool_result")
+		? [{ role: "system", content: text("Request every item in this one response.") }]
+		: [];
+	return [messages[0], environment, ...messages.slice(1), ...hint, ...(messages.length > 1 ? [reminder] : [])];
+}
+
 async function relayed() {
 	const settings = JSON.parse(readFileSync(flag("--settings"), "utf8"));
 	const response = await fetch(`${process.env.ANTHROPIC_BASE_URL}/v1/messages`, {
 		method: "POST",
 		body: JSON.stringify({
 			system: [{ type: "text", text: readFileSync(flag("--system-prompt-file"), "utf8") }],
-			messages: relayedHistory(),
+			messages: withEnvironment(relayedHistory()),
 			...JSON.parse(settings.env.CLAUDE_CODE_EXTRA_BODY),
 		}),
 	});

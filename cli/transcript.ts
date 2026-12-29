@@ -15,6 +15,7 @@ import {
 import {
   clampEffortLevel,
   resolveModelCapabilities,
+  type EffortLevel,
   type ModelCapabilities,
 } from "./model-catalog.ts";
 import { isVisibleAnswer, type NativeContentBlock, type NativeFrame, type NativeMessage } from "./native-types.ts";
@@ -45,6 +46,13 @@ export interface NativeSystemInjection {
   content: Array<Record<string, unknown>>;
 }
 
+/** A system message the plugin sent right before an answer, which later requests keep there. */
+export interface CarriedSystemMessage {
+  /** Zero-based ordinal of that answer among those that are replayed. */
+  beforeAssistant: number;
+  message: Record<string, unknown>;
+}
+
 export interface NativeTranscriptPlan {
   requestTools: Array<Record<string, unknown>>;
   systemInjections: NativeSystemInjection[];
@@ -55,6 +63,8 @@ interface ReplayCarrier {
   message: NativeMessage;
   projection: AssistantProjection;
   initialSystemMessages?: unknown[];
+  /** System messages of the plugin's own (effort, a new date) sent right before this answer. */
+  precedingSystemMessages?: Record<string, unknown>[];
 }
 
 interface AssistantProjection {
@@ -203,6 +213,23 @@ export function getInitialSystemMessages(messages: Message[]): unknown[] | undef
   return undefined;
 }
 
+/**
+ * The plugin's own system messages of earlier turns, each before the answer it was sent for. A model with preserved
+ * thinking refuses or drops thinking once anything before it is added, moved or removed.
+ */
+export function getCarriedSystemMessages(messages: Message[]): CarriedSystemMessage[] {
+  const carried: CarriedSystemMessage[] = [];
+  let beforeAssistant = 0;
+  for (const message of messages) {
+    if (message.role !== "assistant" || assistantContent(message).length === 0) continue;
+    for (const system of replayCarrier(message)?.precedingSystemMessages ?? []) {
+      carried.push({ beforeAssistant, message: clone(system) });
+    }
+    beforeAssistant += 1;
+  }
+  return carried;
+}
+
 function projectionsEqual(left: AssistantProjection, right: AssistantProjection): boolean {
   return JSON.stringify(left) === JSON.stringify(right);
 }
@@ -247,7 +274,7 @@ function canonicalAssistantContent(message: AssistantMessage): NativeContentBloc
   for (const block of message.content) {
     if (block.type === "text" && block.text.trim()) {
       blocks.push({ type: "text", text: sanitizeSurrogates(block.text) });
-    } else if (block.type === "thinking" && block.thinking.trim() && block.thinkingSignature) {
+    } else if (block.type === "thinking" && block.thinkingSignature) {
       if (block.redacted) {
         blocks.push({ type: "redacted_thinking", data: block.thinkingSignature });
       } else {
@@ -482,6 +509,20 @@ export function prepareNativeTranscript(
   };
 }
 
+/** The effort a request asks for; none where the model has no effort or doesn't think. */
+export function requestedEffort(
+  options: SimpleStreamOptions | undefined,
+  caps: ModelCapabilities,
+): EffortLevel | undefined {
+  if (options?.reasoning) {
+    return caps.supportsAdaptiveThinking || caps.supportsEffort
+      ? clampEffortLevel(options.reasoning, caps.supportedEffortLevels)
+      : undefined;
+  }
+  // Models such as Opus 5.5 reject `disabled`; use the lowest adaptive effort instead.
+  return caps.supportsDisabledThinking ? undefined : clampEffortLevel("low", caps.supportedEffortLevels);
+}
+
 export function buildExtraBody(
   modelId: string,
   nativeTools: Array<Record<string, unknown>>,
@@ -492,16 +533,20 @@ export function buildExtraBody(
   const body: Record<string, unknown> = { tools: nativeTools };
   if (options?.maxTokens !== undefined) body.max_tokens = options.maxTokens;
 
+  const effort = requestedEffort(options, caps);
+  // With markers the level is set per message (`rewriteInitialRequest`). The top-level one is part of the cached prompt,
+  // so it never changes; it is the lowest, as an organization may cap effort. As pi-ai does.
+  const topLevelEffort = caps.supportsEffortMarkers ? clampEffortLevel("low", caps.supportedEffortLevels) : effort;
+  // Pi's compaction and hooks change what thinking was signed after. The API then drops that thinking (reported in
+  // `input_transformations`) instead of refusing every later request.
+  const binding = caps.supportsEffortMarkers ? { block_binding: { prefix_mismatch_behavior: "drop_block" } } : {};
+
   if (options?.reasoning) {
     if (caps.supportsAdaptiveThinking) {
-      body.thinking = { type: "adaptive", display: "summarized" };
-      body.output_config = {
-        effort: clampEffortLevel(options.reasoning, caps.supportedEffortLevels),
-      };
+      body.thinking = { type: "adaptive", display: "summarized", ...binding };
+      body.output_config = { effort: topLevelEffort };
     } else if (caps.supportsEffort) {
-      body.output_config = {
-        effort: clampEffortLevel(options.reasoning, caps.supportedEffortLevels),
-      };
+      body.output_config = { effort: topLevelEffort };
     } else {
       // Legacy non-adaptive, non-effort models (such as Haiku 4.5 and Opus 4.5) reject
       // `output_config.effort` and use budget-based extended thinking instead.
@@ -521,9 +566,8 @@ export function buildExtraBody(
       body.thinking = { type: "enabled", budget_tokens: Math.max(1024, budget) };
     }
   } else if (!caps.supportsDisabledThinking) {
-    // Models such as Opus 5.5 reject `disabled`; use the lowest adaptive effort instead.
-    body.thinking = { type: "adaptive" };
-    body.output_config = { effort: clampEffortLevel("low", caps.supportedEffortLevels) };
+    body.thinking = { type: "adaptive", ...binding };
+    body.output_config = { effort: topLevelEffort };
   } else {
     body.thinking = { type: "disabled" };
     // Native clear-thinking edits are invalid when thinking is disabled.
@@ -536,6 +580,7 @@ export function makeReplayDiagnostic(
   message: NativeMessage,
   output: AssistantMessage,
   initialSystemMessages?: unknown[],
+  precedingSystemMessages?: Record<string, unknown>[],
 ) {
   return {
     type: NATIVE_REPLAY_DIAGNOSTIC,
@@ -546,6 +591,7 @@ export function makeReplayDiagnostic(
         message: clone(message),
         projection: assistantProjection(output),
         ...(initialSystemMessages ? { initialSystemMessages: clone(initialSystemMessages) } : {}),
+        ...(precedingSystemMessages?.length ? { precedingSystemMessages: clone(precedingSystemMessages) } : {}),
       },
     },
   };

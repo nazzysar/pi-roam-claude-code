@@ -27,7 +27,7 @@ Owners may also inspect `nazzysar.claude-code.machine` (`ClaudeMachine`) before 
 - **Turn relay & history integrity:** Requests pass through a loopback single-turn HTTP relay in the session's worker that restores Pi Roam's canonical transcript, preserves 1-hour prompt cache breakpoints within Anthropic's 4-breakpoint limit, and strips Claude Code's injected reminders and hidden tools.
 - **Inert tools & isolated folders:** Claude Code runs with built-in tools disabled (`--tools ""`) in an isolated per-user temp directory (`0700` on POSIX) and receives Pi's tool definitions through an inert MCP server that rejects any direct tool execution.
 - **Warm process pooling:** Up to two warm `claude` processes per worker are reused for up to five minutes across linear text turns and discarded after tool calls, invisible answers, history mismatches, or plugin reload.
-- **Thinking & effort compatibility:** Adaptive/effort models send effort clamped to each model's supported effort levels; legacy non-effort models (such as Haiku 4.5 and Opus 4.5) use budget-based extended thinking instead of `output_config.effort`.
+- **Thinking & effort compatibility:** Adaptive/effort models send effort clamped to each model's supported effort levels; models that take effort per message get a marker when the level changes, in place of Claude Code's own, and keep it there in later requests (a change between tool calls waits for the next user message); legacy non-effort models (such as Haiku 4.5 and Opus 4.5) use budget-based extended thinking instead of `output_config.effort`. Thinking that no longer matches its history, such as after a compaction, is dropped by the API and reported in the answer's `anthropic_input_transformations` diagnostic.
 
 ## Usage & billing guard
 

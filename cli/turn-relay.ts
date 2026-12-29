@@ -114,6 +114,7 @@ export class AnthropicCapture {
       case "message_delta":
         if (this.message) {
           Object.assign(this.message, event.delta);
+          if (Array.isArray(event.input_transformations)) this.message.input_transformations = copy(event.input_transformations);
           if (event.usage) this.message.usage = { ...this.message.usage, ...event.usage } as NativeMessage["usage"];
         }
         break;
@@ -205,7 +206,6 @@ export class TurnRelay {
   /** The upstream request failed before Anthropic sent a response status. */
   upstreamFailed = false;
   errorBody = Buffer.alloc(0);
-  originalRequestBody?: Buffer;
   requestBody?: Buffer;
 
   private readonly upstream: URL;
@@ -267,12 +267,16 @@ export class TurnRelay {
     this.failure = undefined;
     this.upstreamFailed = false;
     this.errorBody = Buffer.alloc(0);
-    this.originalRequestBody = undefined;
     this.requestBody = undefined;
     this.transformRequest = transformRequest;
     this.requestBetas = requestBetas;
     this.cancelled = false;
     this.turnAbort = new AbortController();
+  }
+
+  /** Beta features the rewritten body turned out to need; for `transformRequest`, before the headers are made. */
+  requireBetas(betas: string[]): void {
+    this.requestBetas = [...this.requestBetas, ...betas];
   }
 
   /** Disarm the current turn without closing the worker-scoped HTTP server. */
@@ -355,7 +359,6 @@ export class TurnRelay {
     let upstreamRequest: http.ClientRequest | undefined;
     try {
       let body = await this.readBody(request);
-      this.originalRequestBody = Buffer.from(body);
       if (transform) body = transform(body);
       this.requestBody = Buffer.from(body);
       if (this.cancelled) {

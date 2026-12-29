@@ -30,6 +30,8 @@ export interface NativeMessage extends JsonRecord {
   stop_reason?: string | null;
   stop_sequence?: string | null;
   stop_details?: NativeStopDetails | null;
+  /** What the API changed in the request's thinking blocks, such as ones it dropped (`block_binding`). */
+  input_transformations?: JsonRecord[];
 }
 
 export type NativeContentBlock =
@@ -97,6 +99,7 @@ export type AnthropicStreamEvent =
         [key: string]: unknown;
       };
       usage?: Partial<NativeUsage>;
+      input_transformations?: JsonRecord[];
     }
   | { type: "message_stop" }
   | { type: "error"; error?: { type?: string; message?: string } };

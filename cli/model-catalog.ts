@@ -25,6 +25,8 @@ export interface ModelCapabilities {
   readonly supportedEffortLevels: readonly EffortLevel[] | undefined;
   readonly supportsDisabledThinking: boolean;
   readonly supportsNativeToolChanges: boolean;
+  /** Whether effort can change per message, so the cached top-level value stays fixed. */
+  readonly supportsEffortMarkers: boolean;
 }
 
 // pi-ai's Anthropic definitions, given by whoever loaded that provider (`setAnthropicModels`).
@@ -234,6 +236,7 @@ export function resolveModelCapabilities(
       // adaptive models are assumed to be newer and therefore unable to disable thinking.
       supportsDisabledThinking: builtin ? builtin.thinkingLevelMap?.off !== null : !adaptive,
       supportsNativeToolChanges: builtin?.compat?.supportsMidConvoToolChanges === true,
+      supportsEffortMarkers: adaptive && builtin?.compat?.supportsMidConvoEffort === true,
     };
   }
   const canonical = canonicalRoute(modelId);
@@ -249,6 +252,7 @@ export function resolveModelCapabilities(
     supportedEffortLevels: levels,
     supportsDisabledThinking: supportsDisabledThinking(modelId),
     supportsNativeToolChanges: supportsNativeToolChanges(modelId),
+    supportsEffortMarkers: adaptive && builtin?.compat?.supportsMidConvoEffort === true,
   };
 }
 

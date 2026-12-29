@@ -56,7 +56,7 @@ const BUILTIN_FIXTURES: Model<"anthropic-messages">[] = [
 		baseUrl: "https://api.anthropic.com",
 		reasoning: true,
 		thinkingLevelMap: { minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max", off: null },
-		compat: { forceAdaptiveThinking: true, supportsMidConvoToolChanges: true },
+		compat: { forceAdaptiveThinking: true, supportsMidConvoToolChanges: true, supportsMidConvoEffort: true },
 		input: ["text", "image"],
 		cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
 		contextWindow: 1_000_000,
@@ -262,7 +262,10 @@ describe("transcript & buildExtraBody", () => {
 		};
 		const caps56 = resolveModelCapabilities("claude-opus-5-6", opus56Row);
 		const off56 = buildExtraBody("claude-opus-5-6", [], {}, caps56);
-		assert.deepEqual(off56.thinking, { type: "adaptive" });
+		assert.deepEqual(off56.thinking, {
+			type: "adaptive",
+			block_binding: { prefix_mismatch_behavior: "drop_block" },
+		});
 		assert.deepEqual(off56.output_config, { effort: "low" });
 	});
 
@@ -523,9 +526,9 @@ describe("rewriteInitialRequest & cache breakpoint enforcement", () => {
 		);
 
 		const rewritten = JSON.parse(
-			rewriteInitialRequest(body, frames, [{ role: "system", content: [{ type: "text", text: "Today's date is 2026-12-29." }] }]).toString(
-				"utf8",
-			),
+			rewriteInitialRequest(body, frames, {
+				initialSystemMessages: [{ role: "system", content: [{ type: "text", text: "Today's date is 2026-12-29." }] }],
+			}).body.toString("utf8"),
 		) as { system: Array<Record<string, unknown>>; tools: Array<Record<string, unknown>>; messages: Array<{ content: unknown[] }> };
 
 		const count = (items: unknown[]) =>
@@ -663,6 +666,189 @@ describe("usage reporting & folders", () => {
 			)!.error,
 			/ANTHROPIC_BASE_URL/,
 		);
+	});
+});
+
+describe("effort per message", () => {
+	const OPUS: DiscoveredClaudeModel = {
+		value: "opus",
+		resolvedModel: "claude-opus-5-6",
+		displayName: "Opus 5.6",
+		description: "Opus 5.6",
+		supportsEffort: true,
+		supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
+		supportsAdaptiveThinking: true,
+	};
+	type Sent = {
+		messages: Array<{ role: string; content: unknown; output_config?: { effort: string } }>;
+		output_config?: { effort: string };
+		thinking?: { type: string; block_binding?: unknown };
+	};
+	const user = (content: string): Message => ({ role: "user", content, timestamp: 1 }) as Message;
+	const text = (value: string) => [{ type: "text", text: value }];
+	const environment = (effort?: string) => ({
+		role: "system",
+		content: text("# Environment"),
+		...(effort && { output_config: { effort } }),
+	});
+	/** The body Claude Code would send for `messages`, rewritten. */
+	const rewrite = (messages: unknown[], options: Parameters<typeof rewriteInitialRequest>[2], body: object = {}) => {
+		const frames = prepareFrames([user("one")]);
+		const rewritten = rewriteInitialRequest(Buffer.from(JSON.stringify({ messages, ...body })), frames, options);
+		return { ...rewritten, sent: JSON.parse(rewritten.body.toString("utf8")) as Sent };
+	};
+	const efforts = (sent: Sent) => sent.messages.flatMap(({ output_config }) => output_config?.effort ?? []);
+	const first = { role: "user", content: text("one") };
+
+	it("replaces the effort Claude Code marks, also on a model pi-ai has no markers for", () => {
+		for (const effortMarkers of [true, false]) {
+			const { sent, betas, effort } = rewrite([first, environment("medium")], { effort: "max", effortMarkers });
+			assert.deepEqual(efforts(sent), ["max"]);
+			assert.deepEqual(betas, ["mid-conversation-output-config-2026-07-01"]);
+			assert.equal(effort, "max");
+		}
+	});
+
+	it("marks the effort itself where Claude Code does not, and leaves models without markers alone", () => {
+		assert.deepEqual(efforts(rewrite([first, environment()], { effort: "high", effortMarkers: true }).sent), ["high"]);
+		const without = rewrite([first, environment()], { effort: "high" }, { output_config: { effort: "high" } });
+		assert.deepEqual(efforts(without.sent), []);
+		assert.deepEqual(without.betas, []);
+		assert.equal(without.effort, "high");
+	});
+
+	it("sends no marker while thinking is off, but keeps those of the history for later", () => {
+		const initialSystemMessages = [environment("high")];
+		const { sent, betas, effort, initialSystemMessages: kept } = rewrite(
+			[first, environment("medium")],
+			{ initialSystemMessages, effortMarkers: true },
+			{ thinking: { type: "disabled" } },
+		);
+		assert.deepEqual(efforts(sent), []);
+		assert.deepEqual(betas, []);
+		assert.equal(effort, undefined);
+		assert.deepEqual(kept, initialSystemMessages);
+	});
+
+	it("keeps the top-level effort fixed and lets the API drop thinking whose history changed", () => {
+		setAnthropicModels(BUILTIN_FIXTURES);
+		const caps = resolveModelCapabilities("claude-opus-5-6", OPUS);
+		for (const reasoning of [undefined, "low", "max"] as const) {
+			const body = buildExtraBody("claude-opus-5-6", [], { reasoning }, caps) as Sent;
+			assert.deepEqual(body.output_config, { effort: "low" });
+			assert.deepEqual(body.thinking?.block_binding, { prefix_mismatch_behavior: "drop_block" });
+		}
+		const older = resolveModelCapabilities("claude-opus-4-6", undefined);
+		const body = buildExtraBody("claude-opus-4-6", [], { reasoning: "high" }, older) as Sent;
+		assert.deepEqual(body.output_config, { effort: "high" });
+		assert.equal(body.thinking?.block_binding, undefined);
+	});
+
+	it("only ever appends across level changes, tool rounds, a new day and new processes", async () => {
+		setAnthropicModels(BUILTIN_FIXTURES);
+		const dir = await makeTempFakeDir();
+		const requests: Array<{ sent: Sent; beta: string }> = [];
+		let calls = false;
+		const api = http.createServer(async (request, response) => {
+			const chunks: Buffer[] = [];
+			for await (const chunk of request) chunks.push(chunk as Buffer);
+			requests.push({
+				sent: JSON.parse(Buffer.concat(chunks).toString("utf8")) as Sent,
+				beta: String(request.headers["anthropic-beta"]),
+			});
+			const id = `toolu_${requests.length}`;
+			const block = calls ? { type: "tool_use", id, name: "mcp__pi__read", input: {} } : { type: "text", text: "ok" };
+			const dropped = [{ type: "thinking_dropped", path: "messages.1.content.0", reason: "prefix_binding_mismatch" }];
+			const events = [
+				{
+					type: "message_start",
+					message: { id: "msg", model: "claude-opus-5-6", role: "assistant", content: [], usage: { input_tokens: 1, output_tokens: 0 }, input_transformations: dropped },
+				},
+				{ type: "content_block_start", index: 0, content_block: block },
+				{ type: "content_block_stop", index: 0 },
+				{ type: "message_delta", delta: { stop_reason: calls ? "tool_use" : "end_turn" }, usage: { output_tokens: 1 } },
+				{ type: "message_stop" },
+			];
+			response.writeHead(200, { "content-type": "text/event-stream" });
+			response.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
+		});
+		await new Promise<void>((resolve) => api.listen(0, "127.0.0.1", resolve));
+		const upstreamUrl = `http://127.0.0.1:${(api.address() as AddressInfo).port}`;
+		const history: Message[] = [
+			{
+				role: "system",
+				content: "sys",
+				toolsAdded: [{ name: "read", description: "", parameters: { type: "object", properties: {} } as never }],
+				timestamp: 1,
+			},
+		];
+		const model = modelFromDiscovery(OPUS);
+		/** One request; its answer, stored as JSON as a session does, joins the history. */
+		const turn = async (reasoning: "low" | "high" | "max", options: { tool?: boolean; date?: string; cold?: boolean } = {}) => {
+			calls = options.tool === true;
+			if (options.cold) await closeClaudeProcesses();
+			const env = {
+				PI_CLAUDE_CODE_COMMAND: FAKE_CLAUDE,
+				FAKE_CLAUDE: dir,
+				FAKE_CLAUDE_RELAY: "whole",
+				FAKE_CLAUDE_DATE: options.date ?? "2026-12-29",
+			};
+			const message = await collectStream(
+				streamClaudeCode(model, { messages: history } as TranscriptContext, {
+					env,
+					discovered: OPUS,
+					sessionId: "effort",
+					upstreamUrl,
+					reasoning,
+				}),
+			);
+			assert.equal(message.errorMessage, undefined);
+			history.push(JSON.parse(JSON.stringify(message)) as Message);
+			return message;
+		};
+		const result = (message: AssistantMessage) => {
+			const call = message.content.find((block) => block.type === "toolCall")!;
+			return { role: "toolResult", toolCallId: call.id, toolName: "read", content: text("body"), isError: false, timestamp: 1 } as Message;
+		};
+		try {
+			history.push(user("one"));
+			assert.equal((await turn("max")).providerThinkingLevel, "max");
+			history.push(user("two"));
+			await turn("max");
+			history.push(user("three"));
+			const call = await turn("low", { tool: true });
+			assert.equal(call.providerThinkingLevel, "low");
+			// A change between tool calls waits for the next message, and is recorded as such.
+			history.push(result(call));
+			assert.equal((await turn("high")).providerThinkingLevel, "low");
+			history.push(user("four"));
+			assert.equal((await turn("high", { cold: true, date: "2026-12-30" })).providerThinkingLevel, "high");
+			history.push(user("five"));
+			const last = await turn("high", { date: "2026-12-30" });
+			history.push(user("six"));
+			await turn("high", { cold: true, date: "2026-12-30" });
+
+			assert.deepEqual(efforts(requests.at(-1)!.sent), ["max", "low", "high"]);
+			const plain = ({ sent }: { sent: Sent }) =>
+				JSON.parse(JSON.stringify(sent.messages, (key, value) => (key === "cache_control" ? undefined : value))) as unknown[];
+			for (const [index, request] of requests.entries()) {
+				assert.deepEqual(request.sent.output_config, { effort: "low" });
+				assert.match(request.beta, /mid-conversation-output-config-2026-07-01/);
+				assert.match(request.beta, /thinking-binding-controls-2026-08-01/);
+				if (index === 0) continue;
+				const before = plain(requests[index - 1]!);
+				assert.deepEqual(plain(request).slice(0, before.length), before, `request ${index + 1} changed what came before`);
+			}
+			const dates = JSON.stringify(requests.at(-1)!.sent.messages).match(/Today's date is 2026-12-30/g);
+			assert.equal(dates?.length, 1);
+			assert.deepEqual(last.diagnostics?.find(({ type }) => type === "anthropic_input_transformations")?.details, {
+				transformations: [{ type: "thinking_dropped", path: "messages.1.content.0", reason: "prefix_binding_mismatch" }],
+			});
+		} finally {
+			await closeClaudeProcesses();
+			await new Promise((resolve) => api.close(resolve));
+			await rm(dir, { recursive: true, force: true });
+		}
 	});
 });
 

@@ -9,7 +9,7 @@ import { emptyFolder, runFolder } from "../folders.ts";
 import { usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
 import { deleteEnvKey, envFlagEnabled, envValue } from "./env.ts";
 import { INERT_MCP } from "./inert-mcp.ts";
-import type { DiscoveredClaudeModel } from "./model-catalog.ts";
+import type { DiscoveredClaudeModel, EffortLevel } from "./model-catalog.ts";
 import {
   isVisibleAnswer,
   type AnthropicStreamEvent,
@@ -19,7 +19,7 @@ import {
   type NativeResult,
   type NativeUsage,
 } from "./native-types.ts";
-import type { NativeSystemInjection, ToolManifestEntry } from "./transcript.ts";
+import type { CarriedSystemMessage, NativeSystemInjection, ToolManifestEntry } from "./transcript.ts";
 import { TurnRelay } from "./turn-relay.ts";
 
 export const INSTALL_HINT =
@@ -32,6 +32,8 @@ const STUCK_HINT =
 /** Optional PowerShell host used to launch a configured `.ps1` Claude Code command. */
 export const POWERSHELL_ENV = "PI_CLAUDE_CODE_POWERSHELL";
 const MAX_CACHE_BREAKPOINTS = 4;
+const EFFORT_MARKERS_BETA = "mid-conversation-output-config-2026-07-01";
+const THINKING_BINDING_BETA = "thinking-binding-controls-2026-08-01";
 
 export interface ClaudeStatus {
   available: boolean;
@@ -63,6 +65,12 @@ export interface RunClaudeInput {
   upstreamUrl?: string;
   /** Native system messages Claude Code injected immediately after that user message. */
   initialSystemMessages?: unknown[];
+  /** The plugin's own system messages of earlier turns, which stay where they were sent. */
+  carriedSystemMessages?: CarriedSystemMessage[];
+  /** The effort asked for; none for a model without it, or that doesn't think. */
+  effort?: EffortLevel;
+  /** Whether the model takes effort per message. One Claude Code itself marks does too. */
+  effortMarkers?: boolean;
   /** Pi system/tool deltas to restore at their historical assistant boundaries. */
   nativeSystemInjections?: NativeSystemInjection[];
   /** Beta features appended to Claude Code's own request header by the turn relay. */
@@ -87,6 +95,10 @@ export interface RunClaudeOutput {
     rebuilt?: string;
   };
   initialSystemMessages?: unknown[];
+  /** The plugin's own system messages sent right before this answer. */
+  precedingSystemMessages?: Record<string, unknown>[];
+  /** The effort this answer was given at. */
+  effort?: string;
   /** Latest plan-limit status Claude Code reported for this turn. */
   rateLimit?: RateLimitInfo;
 }
@@ -698,32 +710,7 @@ function withoutCacheControl(value: unknown): unknown {
 interface NativeRequestMessage {
   role?: string;
   content?: unknown;
-}
-
-function requestMessages(body: Buffer | undefined): NativeRequestMessage[] | undefined {
-  if (!body) return undefined;
-  try {
-    const payload = JSON.parse(body.toString("utf8")) as { messages?: unknown };
-    return Array.isArray(payload.messages) ? (payload.messages as NativeRequestMessage[]) : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function deriveInitialSystemMessages(body: Buffer | undefined): unknown[] | undefined {
-  const messages = requestMessages(body);
-  if (messages?.[0]?.role !== "user") return undefined;
-  let end = 1;
-  while (messages[end]?.role === "system") end += 1;
-  const systems = messages.slice(1, end);
-
-  // A replayed history from an older carrier has the date reminder at the
-  // moving tail rather than in the initial environment reminder. Snapshot it
-  // beside the environment so the next request has a stable prefix.
-  let trailingStart = messages.length;
-  while (trailingStart > end && messages[trailingStart - 1]?.role === "system") trailingStart -= 1;
-  if (trailingStart < messages.length) systems.push(...messages.slice(trailingStart));
-  return systems.length ? structuredClone(systems) : undefined;
+  output_config?: { effort?: string };
 }
 
 function contentText(content: unknown): string {
@@ -985,14 +972,20 @@ function messagesFromPi(messages: NativeRequestMessage[], frames: NativeFrame[])
     first!,
     ...messages.slice(1, leadingSystemEnd(messages)),
     ...rest,
-    // What only repeats the start is dropped later (`withoutRepeatedSystemMessages`).
+    // Only a new date of these is kept (`withoutLaterReminders`).
     ...(rest.length ? messages.slice(lastOther + 1) : []),
   ];
 }
 
-function injectNativeSystemMessages(
+/**
+ * Put system messages at their places: Pi's own (`injections`), then the plugin's of earlier turns (`carried`), each before
+ * its answer, and the plugin's new ones (`preceding`) at the end. A later request has them in the same order.
+ */
+function injectSystemMessages(
   messages: NativeRequestMessage[],
   injections: NativeSystemInjection[],
+  carried: Array<{ beforeAssistant: number; message: NativeRequestMessage }>,
+  preceding: NativeRequestMessage[],
 ): NativeRequestMessage[] {
   const byAssistant = new Map<number, NativeRequestMessage[]>();
   const trailing: NativeRequestMessage[] = [];
@@ -1006,6 +999,10 @@ function injectNativeSystemMessages(
     }
   }
 
+  for (const { beforeAssistant, message } of carried) {
+    byAssistant.set(beforeAssistant, [...(byAssistant.get(beforeAssistant) ?? []), structuredClone(message)]);
+  }
+
   const output: NativeRequestMessage[] = [];
   let assistantOrdinal = 0;
   for (const message of messages) {
@@ -1017,7 +1014,7 @@ function injectNativeSystemMessages(
     output.push(message);
   }
   if (byAssistant.size > 0) throw new Error("Claude Code request lost an assistant boundary needed by system history");
-  output.push(...trailing);
+  output.push(...trailing, ...preceding);
   return output;
 }
 
@@ -1047,26 +1044,6 @@ function leadingSystemText(messages: NativeRequestMessage[]): string {
     .join("\n");
 }
 
-/**
- * Drop later system messages that only repeat the leading ones. Claude Code
- * appends a date reminder after the newest message when it replays a history,
- * but a warm process does not have it at that position. Kept anywhere past the
- * leading block, the copy changes the request prefix between turns and the
- * prompt cache misses. The leading environment message already carries it.
- */
-function withoutRepeatedSystemMessages(messages: NativeRequestMessage[]): NativeRequestMessage[] {
-  const leadingEnd = leadingSystemEnd(messages);
-  const leadingText = leadingSystemText(messages);
-
-  return messages.filter((message, index) => {
-    if (index < leadingEnd || message.role !== "system") {
-      return true;
-    }
-    const text = contentText(message.content);
-    return !text || !leadingText.includes(text);
-  });
-}
-
 const DATE_REMINDER = /^Today's date is \d{4}-\d{2}-\d{2}\.$/u;
 
 /** The text of a block that holds only Claude Code's date reminder. */
@@ -1076,57 +1053,96 @@ function dateReminderText(block: unknown): string | undefined {
 }
 
 /**
- * Move Claude Code's newest date reminder to the end of the request. After the
- * date changes, the reminder no longer repeats the leading block, and a warm
- * process keeps it where its previous request ended while a fresh one appends
- * it after the newest message. At the end, after the final cache breakpoint,
- * both layouts share the prefix and the model still learns the new date.
- * Older date reminders past the leading block, and one that repeats the
- * leading block, are dropped.
+ * The conversation without the system messages Claude Code adds past the leading block, and the newest date among them.
+ * It puts them where its own request ends (a date reminder, a hint after tool results) and leaves them out or elsewhere
+ * in the next one. The plugin keeps only a new date, and places that itself, once (`rewriteInitialRequest`).
  */
-function withDateReminderAtEnd(messages: NativeRequestMessage[]): NativeRequestMessage[] {
-  const leadingEnd = leadingSystemEnd(messages);
-  const dates: string[] = [];
-  const output = messages.flatMap((message, index) => {
-    const blocks = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
+function withoutLaterReminders(messages: NativeRequestMessage[]): {
+  messages: NativeRequestMessage[];
+  newestDate: string | undefined;
+} {
+  const later = messages.filter((message) => message.role === "system");
+  const blocks = later.flatMap(({ content }) => (typeof content === "string" ? [{ type: "text", text: content }] : content));
+  return {
+    messages: messages.filter((message) => message.role !== "system"),
+    newestDate: blocks.map(dateReminderText).findLast((date) => date !== undefined),
+  };
+}
 
-    if (index < leadingEnd || message.role !== "system" || !Array.isArray(blocks)) {
-      return [message];
+/** Whether the newest user message says something new: one with only tool results continues the turn before it. */
+function hasNewInput(message: NativeRequestMessage | undefined): boolean {
+  if (message?.role !== "user") return false;
+  if (!Array.isArray(message.content)) return true;
+  return message.content.some((block) => !isBlock(block) || block.type !== "tool_result");
+}
+
+/**
+ * The effort the reply to `messages` is given at, by the API's rule: a marker counts from the next user message with new
+ * input, or at once right after one.
+ */
+function effortInForce(messages: NativeRequestMessage[], topLevel: string | undefined): string | undefined {
+  let marked = topLevel;
+  let inForce = topLevel;
+  let afterNewInput = false;
+  for (const message of messages) {
+    if (message.role === "system") {
+      marked = message.output_config?.effort ?? marked;
+      if (afterNewInput) inForce = marked;
+    } else {
+      afterNewInput = hasNewInput(message);
+      if (afterNewInput) inForce = marked;
     }
-
-    const rest = blocks.filter((block) => dateReminderText(block) === undefined);
-    dates.push(...blocks.map(dateReminderText).filter((date) => date !== undefined));
-
-    if (rest.length === blocks.length) {
-      return [message];
-    }
-
-    return rest.length ? [{ ...message, content: rest }] : [];
-  });
-
-  const newest = dates.at(-1);
-  if (!newest || leadingSystemText(messages).includes(newest)) {
-    return output;
   }
+  return inForce;
+}
 
-  return [...output, { role: "system", content: newest }];
+/** Without the effort Claude Code put on `message`; nothing when it held only that. */
+function withoutEffort(message: NativeRequestMessage): NativeRequestMessage[] {
+  if (message.role !== "system" || message.output_config === undefined) return [message];
+  const { output_config: _, ...rest } = message;
+  return Array.isArray(rest.content) && rest.content.length === 0 ? [] : [rest];
+}
+
+export interface RewriteOptions {
+  initialSystemMessages?: unknown[];
+  nativeSystemInjections?: NativeSystemInjection[];
+  carriedSystemMessages?: CarriedSystemMessage[];
+  effort?: EffortLevel;
+  effortMarkers?: boolean;
+  onRebuild?: (reason: string) => void;
+}
+
+export interface RewrittenRequest {
+  body: Buffer;
+  /** Beta features the body needs. */
+  betas: string[];
+  /** The system messages after the first user message, for later requests to repeat. */
+  initialSystemMessages?: unknown[];
+  /** The plugin's own system messages at the end, for later requests to keep before this request's answer. */
+  precedingSystemMessages: Record<string, unknown>[];
+  /** The effort the reply is given at. */
+  effort?: string;
 }
 
 /**
  * Give Claude Code's request Pi's history. One that doesn't line up with it is refused; with `onRebuild` its messages
  * are built from Pi's history alone instead, and that is told why, so that no history ends a conversation for good.
+ *
+ * What the plugin adds itself is only ever appended, and stays where it was sent: the effort when it changes, and a new
+ * date. Claude Code marks its own effort, which is not the one asked for, and a marker outranks the top-level value.
  */
 export function rewriteInitialRequest(
   body: Buffer,
   frames: NativeFrame[],
-  initialSystemMessages: unknown[] | undefined,
-  nativeSystemInjections?: NativeSystemInjection[],
-  onRebuild?: (reason: string) => void,
-): Buffer {
+  options: RewriteOptions = {},
+): RewrittenRequest {
+  const { initialSystemMessages, nativeSystemInjections, effort, onRebuild } = options;
   const payload = JSON.parse(body.toString("utf8")) as {
     messages?: NativeRequestMessage[];
     system?: unknown;
     tools?: unknown;
+    thinking?: { type?: string; block_binding?: unknown };
+    output_config?: { effort?: string };
   };
   let messages = payload.messages;
   let rebuilt = false;
@@ -1147,25 +1163,67 @@ export function rewriteInitialRequest(
     rebuilt = true;
   }
 
-  if (initialSystemMessages?.length && messages) {
-    let systemEnd = 1;
-    while (messages[systemEnd]?.role === "system") systemEnd += 1;
-    messages.splice(1, systemEnd - 1, ...(structuredClone(initialSystemMessages) as NativeRequestMessage[]));
+  const fromCommand = messages!.some((message) => message.output_config !== undefined);
+  const leadingEnd = leadingSystemEnd(messages!);
+  let leading = messages!.slice(1, leadingEnd);
+  // Effort can't be marked while thinking is off.
+  const thinks = effort !== undefined && payload.thinking?.type !== "disabled";
+  const carriesEffort = (initialSystemMessages as NativeRequestMessage[] | undefined)?.some(
+    (message) => message.output_config !== undefined,
+  );
+  const marks = thinks && (options.effortMarkers === true || fromCommand || carriesEffort === true);
+  if (initialSystemMessages?.length) {
+    leading = structuredClone(initialSystemMessages) as NativeRequestMessage[];
+    if (!marks) leading = leading.flatMap(withoutEffort);
+  } else if (marks) {
+    const marked = leading.find((message) => message.output_config !== undefined);
+    leading = leading.flatMap((message) => (message === marked ? [message] : withoutEffort(message)));
+    if (marked) marked.output_config = { ...marked.output_config, effort };
+    else leading.push({ role: "system", content: [], output_config: { effort } });
+  } else {
+    leading = leading.flatMap(withoutEffort);
   }
-  if (messages) {
-    messages = withDateReminderAtEnd(withoutRepeatedSystemMessages(messages));
-    payload.messages = messages;
+  const snapshot = initialSystemMessages ?? (leading.length ? structuredClone(leading) : undefined);
+  const later = withoutLaterReminders(messages!.slice(leadingEnd));
+  messages = [messages![0]!, ...leading, ...later.messages];
+
+  const carried = (options.carriedSystemMessages ?? []).flatMap(({ beforeAssistant, message }) =>
+    (marks ? [message as NativeRequestMessage] : withoutEffort(message as NativeRequestMessage)).map((kept) => ({
+      beforeAssistant,
+      message: kept,
+    })),
+  );
+  const preceding: NativeRequestMessage[] = [];
+  const knownDates = [leadingSystemText(messages), ...carried.map(({ message }) => contentText(message.content))];
+  const latestDate = knownDates.findLast((text) => text.includes("Today's date is "));
+  if (later.newestDate && !latestDate?.includes(later.newestDate)) {
+    preceding.push({ role: "system", content: [{ type: "text", text: later.newestDate }] });
+  }
+  const latestEffort = [...leading, ...carried.map(({ message }) => message)].findLast(
+    (message) => message.output_config !== undefined,
+  )?.output_config?.effort;
+  const newestTurn = messages.findLast((message) => message.role !== "system");
+  // Between tool calls a new level waits for the next user message: the API would not apply it earlier either.
+  if (marks && latestEffort !== effort && hasNewInput(newestTurn)) {
+    preceding.push({ role: "system", content: [], output_config: { effort } });
   }
 
-  if (nativeSystemInjections) {
-    messages = injectNativeSystemMessages(messages!, nativeSystemInjections);
-    payload.messages = messages;
-    normalizeLeadingSystemCache(payload.system);
-  }
-  if (initialSystemMessages?.length || nativeSystemInjections || rebuilt) setReplayCacheBreakpoints(messages!);
+  messages = injectSystemMessages(messages, nativeSystemInjections ?? [], carried, preceding);
+  payload.messages = messages;
+  if (nativeSystemInjections) normalizeLeadingSystemCache(payload.system);
+  if (initialSystemMessages?.length || nativeSystemInjections || rebuilt) setReplayCacheBreakpoints(messages);
   enforceMaxCacheBreakpoints(payload);
 
-  return Buffer.from(JSON.stringify(payload));
+  const betas: string[] = [];
+  if (messages.some((message) => message.output_config !== undefined)) betas.push(EFFORT_MARKERS_BETA);
+  if (payload.thinking?.block_binding !== undefined) betas.push(THINKING_BINDING_BETA);
+  return {
+    body: Buffer.from(JSON.stringify(payload)),
+    betas,
+    initialSystemMessages: snapshot,
+    precedingSystemMessages: structuredClone(preceding) as Record<string, unknown>[],
+    effort: thinks ? effortInForce(messages, payload.output_config?.effort) : undefined,
+  };
 }
 
 const CLAUDE_PROCESS_MAX_AGE_MS = 5 * 60 * 1_000;
@@ -1438,18 +1496,22 @@ class ClaudeProcess {
     };
     let rewriteFailure: string | undefined;
     let rebuilt: string | undefined;
+    let rewritten: RewrittenRequest | undefined;
     const transform = (asked: boolean) => (body: Buffer) => {
       try {
         // An old Claude Code asks while it only takes the history. That answer would be paid for and thrown away.
         if (!asked) throw new Error("Claude Code sent a request before it had the whole history");
-        return rewriteInitialRequest(
-          body,
-          input.frames,
-          input.initialSystemMessages,
-          input.nativeSystemInjections,
+        rewritten = rewriteInitialRequest(body, input.frames, {
+          initialSystemMessages: input.initialSystemMessages,
+          nativeSystemInjections: input.nativeSystemInjections,
+          carriedSystemMessages: input.carriedSystemMessages,
+          effort: input.effort,
+          effortMarkers: input.effortMarkers,
           // A warm process is refused: a fresh one, which replays Pi's history, is tried first.
-          continuation ? undefined : (reason) => (rebuilt = reason),
-        );
+          onRebuild: continuation ? undefined : (reason) => (rebuilt = reason),
+        });
+        this.relay.requireBetas(rewritten.betas);
+        return rewritten.body;
       } catch (error) {
         this.refused = true;
         rewriteFailure = error instanceof Error ? error.message : String(error);
@@ -1592,8 +1654,9 @@ class ClaudeProcess {
           requestId: this.relay.requestId,
           ...(rebuilt !== undefined && { rebuilt }),
         },
-        initialSystemMessages:
-          input.initialSystemMessages ?? deriveInitialSystemMessages(this.relay.originalRequestBody),
+        initialSystemMessages: rewritten?.initialSystemMessages ?? input.initialSystemMessages,
+        precedingSystemMessages: rewritten?.precedingSystemMessages,
+        effort: rewritten?.effort ?? input.effort,
         rateLimit,
       };
     } catch (error) {

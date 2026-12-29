@@ -28,6 +28,7 @@ import type {
 } from "./native-types.ts";
 import {
   buildExtraBody,
+  getCarriedSystemMessages,
   getInitialSystemMessages,
   makeReplayDiagnostic,
   NATIVE_TOOL_CHANGES_BETA,
@@ -35,6 +36,7 @@ import {
   prepareMessages,
   prepareNativeTranscript,
   prepareTools,
+  requestedEffort,
   TOOL_PREFIX,
 } from "./transcript.ts";
 
@@ -234,6 +236,7 @@ class EventTranslator {
     message: NativeMessage,
     usage: NativeUsage,
     initialSystemMessages?: unknown[],
+    precedingSystemMessages?: Record<string, unknown>[],
   ): void {
     const authoritative = nativeContent(message.content, this.piNames);
     // Replayed under the name the request offers, so the history never shows a bare name working.
@@ -255,8 +258,17 @@ class EventTranslator {
     this.output.errorMessage = mapped.errorMessage;
     this.output.diagnostics = [
       ...(this.output.diagnostics ?? []),
-      makeReplayDiagnostic(message, this.output, initialSystemMessages) as never,
+      makeReplayDiagnostic(message, this.output, initialSystemMessages, precedingSystemMessages) as never,
     ];
+    const transformations = message.input_transformations;
+    if (Array.isArray(transformations) && transformations.length > 0) {
+      // As pi-ai's Anthropic adapter reports them: thinking the API dropped or let through although its history changed.
+      this.output.diagnostics.push({
+        type: "anthropic_input_transformations",
+        timestamp: Date.now(),
+        details: { transformations: transformations.map(({ type, path, reason }) => ({ type, path, reason })) } as never,
+      });
+    }
   }
 
   private startBlock(nativeIndex: number, native: NativeContentBlock): void {
@@ -431,14 +443,22 @@ export function streamClaudeCode(
         env: options?.env,
         upstreamUrl: options?.upstreamUrl,
         initialSystemMessages,
+        carriedSystemMessages: getCarriedSystemMessages(transcript.messages),
+        effort: requestedEffort(options, caps),
+        effortMarkers: caps.supportsEffortMarkers,
         nativeSystemInjections: nativeTranscript?.systemInjections,
         betas: nativeTranscript ? [NATIVE_TOOL_CHANGES_BETA] : undefined,
         sessionId: options?.cacheRetention === "none" ? undefined : options?.sessionId,
         onEvent: (event) => translator.event(event),
         onRateLimit: options?.onRateLimit,
       });
-      translator.finish(response.message, response.usage, response.initialSystemMessages);
-      output.providerThinkingLevel = options?.reasoning;
+      translator.finish(
+        response.message,
+        response.usage,
+        response.initialSystemMessages,
+        response.precedingSystemMessages,
+      );
+      output.providerThinkingLevel = response.effort;
       output.diagnostics = [
         ...(output.diagnostics ?? []),
         {
