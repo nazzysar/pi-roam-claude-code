@@ -1,6 +1,6 @@
 {
 	"name": "nazzysar-claude-code",
-	"version": "0.3.0",
+	"version": "0.3.1",
 	"private": true,
 	"type": "module",
 	"description": "A model provider that sends requests through the claude command installed on the Pi's machine, with that command's own login.",

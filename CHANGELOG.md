@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1]
+
+- Fixed long answers being cut off early. Requests ask for the model's own output limit, as Pi's Anthropic adapter does, instead of Claude Code's lower default (32,000 of 64,000 tokens on Haiku 4.5; 64,000 of 128,000 on Fable 5 and 5.1, Opus 4.6 to 5, and Sonnet 5). Near a full context window the limit is halved until it fits, so that it rarely changes and started processes stay usable.
+- Fixed images in failed tool results being lost. They follow the turn's tool results, as in Pi's adapter. Turns answered on an earlier version keep the form they were sent in.
+- Fixed the model being told the platform, shell and OS of the Pi's machine, which needn't be the one the agent works on. Conversations begun earlier keep that message.
+- Whether thinking can be turned off follows Claude Code's own model list where it says so: Off is no longer offered for Haiku 5.5, and is for Sonnet 5.
+
 ## [0.3.0]
 
 - The process for the turn after a tool call starts while Pi runs the tools, and takes the history then. The next request goes out in about 10 ms instead of 175 ms, or 500 ms in long sessions, once the tools took longer than that start. It only uses one of the two places for warm processes when one is free.
