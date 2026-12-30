@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
   getInitialSystemMessage,
+  getSystemMessageText,
   renderSystemMessageUpdate,
   type AssistantMessage,
   type ImageContent,
@@ -33,6 +34,13 @@ const DEFAULT_THINKING_BUDGETS: Record<string, number> = {
   xhigh: 32768,
   max: 32768,
 };
+
+const CHARS_PER_TOKEN = 3.5;
+const ESTIMATED_IMAGE_CHARS = 4800;
+const CONTEXT_SAFETY_TOKENS = 4096;
+const CONTEXT_SAFETY_RATIO = 0.15;
+const MIN_OUTPUT_WITH_RATIO_MARGIN = 32768;
+const MIN_MAX_TOKENS = 1;
 
 const DEFERRED_TOOL_PLACEHOLDER = {
   name: "__pi_deferred_placeholder__",
@@ -584,15 +592,120 @@ export function requestedEffort(
   return caps.supportsDisabledThinking ? undefined : clampEffortLevel("low", caps.supportedEffortLevels);
 }
 
+function safeJsonStringify(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? "undefined";
+  } catch {
+    return "[unserializable]";
+  }
+}
+
+function estimateTextTokens(text: string): number {
+  return Math.ceil(text.length / CHARS_PER_TOKEN);
+}
+
+function estimateToolsTokens(tools: readonly unknown[] | undefined): number {
+  if (!tools || tools.length === 0) return 0;
+  return estimateTextTokens(safeJsonStringify(tools));
+}
+
+function estimateMessageTokens(message: Message): number {
+  if (message.role === "system") {
+    return (
+      estimateTextTokens(getSystemMessageText(message)) +
+      estimateToolsTokens(message.toolsAdded) +
+      estimateToolsTokens(message.toolsRemoved)
+    );
+  }
+  if (message.role === "user" || message.role === "toolResult") {
+    const chars =
+      typeof message.content === "string"
+        ? message.content.length
+        : message.content.reduce(
+            (total, block) => total + (block.type === "text" ? block.text.length : ESTIMATED_IMAGE_CHARS),
+            0,
+          );
+    return Math.ceil(chars / CHARS_PER_TOKEN);
+  }
+  let chars = 0;
+  for (const block of message.content) {
+    if (block.type === "text") chars += block.text.length;
+    else if (block.type === "thinking") chars += block.thinking.length;
+    else chars += block.name.length + safeJsonStringify(block.arguments).length;
+  }
+  return Math.ceil(chars / CHARS_PER_TOKEN);
+}
+
+/** pi-ai's estimateContextTokens: the last answer's usage plus what came after, or everything without usage. */
+function contextTokens(messages: readonly Message[]): number {
+  let latestPrefixTimestamp = Number.NEGATIVE_INFINITY;
+  let usageInfo: { tokens: number; index: number } | undefined;
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index]!;
+    if (message.role === "assistant") {
+      const { usage } = message;
+      const tokens = usage.totalTokens || usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+      // A newer message inserted before this answer means its usage describes a prefix that is gone.
+      if (
+        message.timestamp >= latestPrefixTimestamp &&
+        message.stopReason !== "aborted" &&
+        message.stopReason !== "error" &&
+        tokens > 0
+      ) {
+        usageInfo = { tokens, index };
+      }
+    }
+    latestPrefixTimestamp = Math.max(latestPrefixTimestamp, message.timestamp);
+  }
+  if (usageInfo) {
+    let trailing = 0;
+    for (let index = usageInfo.index + 1; index < messages.length; index++) {
+      trailing += estimateMessageTokens(messages[index]!);
+    }
+    return usageInfo.tokens + trailing;
+  }
+  let tokens = 0;
+  for (const message of messages) tokens += estimateMessageTokens(message);
+  return tokens;
+}
+
+/**
+ * Like pi-ai's clampMaxTokensToContext, but halving the limit instead of using the exact room: max_tokens is part of
+ * the warm process's fingerprint, so a growing context must change it only a few times, not on every turn.
+ */
+function clampMaxTokensToContext(
+  contextWindow: number,
+  messages: readonly Message[] | undefined,
+  maxTokens: number,
+): number {
+  if (contextWindow <= 0) return Math.max(MIN_MAX_TOKENS, maxTokens);
+  const input = messages ? contextTokens(messages) : 0;
+  const margin = Math.max(CONTEXT_SAFETY_TOKENS, Math.ceil(input * CONTEXT_SAFETY_RATIO));
+  let room = contextWindow - input - margin;
+  if (room < MIN_OUTPUT_WITH_RATIO_MARGIN) {
+    room = Math.min(MIN_OUTPUT_WITH_RATIO_MARGIN, contextWindow - input - CONTEXT_SAFETY_TOKENS);
+  }
+  let limit = Math.max(MIN_MAX_TOKENS, maxTokens);
+  while (limit > room && limit > MIN_MAX_TOKENS) limit = Math.max(MIN_MAX_TOKENS, Math.floor(limit / 2));
+  return limit;
+}
+
 export function buildExtraBody(
   modelId: string,
   nativeTools: Array<Record<string, unknown>>,
   options?: SimpleStreamOptions,
   capabilities?: ModelCapabilities,
+  messages?: readonly Message[],
 ): Record<string, unknown> {
   const caps = capabilities ?? resolveModelCapabilities(modelId);
   const body: Record<string, unknown> = { tools: nativeTools };
-  if (options?.maxTokens !== undefined) body.max_tokens = options.maxTokens;
+  const requestedMaxTokens = options?.maxTokens ?? caps.maxTokens;
+  if (requestedMaxTokens !== undefined) {
+    body.max_tokens =
+      caps.maxTokens !== undefined && caps.contextWindow !== undefined
+        ? clampMaxTokensToContext(caps.contextWindow, messages, requestedMaxTokens)
+        : requestedMaxTokens;
+  }
   if (options?.toolChoice !== undefined && nativeTools.length > 0) body.tool_choice = { type: options.toolChoice };
 
   const effort = requestedEffort(options, caps);
