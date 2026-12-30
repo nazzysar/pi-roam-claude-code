@@ -8,7 +8,7 @@
 - Conversations begun on an earlier version keep their environment message and their tools' earlier form, as a change would drop the model's saved thinking and the prompt cache.
 - Pi's hooks on a request work: `onPayload` (other plugins' `beforeProviderRequest`), `onResponse` and `onProviderStreamEvent`; so does `toolChoice`.
 - A request for which Pi asks no caching (`cacheRetention: "none"`, as a compaction) marks nothing for the prompt cache, so it no longer pays for a one-hour entry.
-- The data kept to replay an answer holds only what the answer itself doesn't, about a tenth of its earlier size. Going back to an earlier version works, but that version can't read this data: it drops the saved thinking of answers given on 0.3.0.
+- The data kept to replay an answer holds only what the answer itself doesn't, about a tenth of its earlier size. Going back to an earlier version works, but that version can't read this data: a conversation begun on 0.3.0 goes on there without its saved thinking. One begun earlier keeps it.
 - Tests run Pi Roam's own cases for model providers (`modelProviderCases`).
 
 ## [0.2.3]
