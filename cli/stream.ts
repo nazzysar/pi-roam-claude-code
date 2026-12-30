@@ -37,6 +37,7 @@ import {
   prepareTools,
   requestedEffort,
   TOOL_PREFIX,
+  usesLegacyTools,
 } from "./transcript.ts";
 
 function emptyUsage(): AssistantMessage["usage"] {
@@ -211,6 +212,7 @@ class EventTranslator {
     usage: NativeUsage,
     initialSystemMessages?: unknown[],
     precedingSystemMessages?: Record<string, unknown>[],
+    legacyTools = false,
   ): void {
     // A call that never ended has the arguments that came: an answer cut off inside it.
     for (const nativeIndex of [...this.openArguments.keys()]) this.stopBlock(nativeIndex);
@@ -235,7 +237,7 @@ class EventTranslator {
     this.output.errorMessage = mapped.errorMessage;
     this.output.diagnostics = [
       ...(this.output.diagnostics ?? []),
-      makeReplayDiagnostic(message, this.output, initialSystemMessages, precedingSystemMessages) as never,
+      makeReplayDiagnostic(message, this.output, initialSystemMessages, precedingSystemMessages, legacyTools) as never,
     ];
     const transformations = message.input_transformations;
     if (Array.isArray(transformations) && transformations.length > 0) {
@@ -401,7 +403,8 @@ export function streamClaudeCode(
     try {
       const caps = resolveModelCapabilities(model.id, options?.discovered);
       const context = { ...sourceContext, messages: prepareMessages(sourceContext.messages, model) };
-      const nativeTranscript = prepareNativeTranscript(context.messages, caps.supportsNativeToolChanges);
+      const legacyTools = usesLegacyTools(context.messages);
+      const nativeTranscript = prepareNativeTranscript(context.messages, caps.supportsNativeToolChanges, legacyTools);
       const transcript = nativeTranscript ? context : collapseSystemMessages(context);
       const initialSystem = getInitialSystemMessage(transcript.messages);
       const systemPrompt = nativeTranscript
@@ -412,7 +415,7 @@ export function streamClaudeCode(
       const tools = getCurrentTools(transcript.messages);
       const frames = prepareFrames(transcript.messages);
       const initialSystemMessages = getInitialSystemMessages(transcript.messages);
-      const preparedTools = prepareTools(tools);
+      const preparedTools = prepareTools(tools, legacyTools);
       const extraBody = buildExtraBody(
         model.id,
         nativeTranscript?.requestTools ?? preparedTools.nativeTools,
@@ -420,6 +423,16 @@ export function streamClaudeCode(
         caps,
       );
       const translator = new EventTranslator(model, output, stream, preparedTools.piNames);
+
+      const { onPayload, onResponse, onProviderStreamEvent } = options ?? {};
+      /** The observer's calls, one after the other; a failure of it fails the request, as in pi-ai's own adapter. */
+      let observed: Promise<void> = Promise.resolve();
+      const observe = (event: AnthropicStreamEvent) => {
+        // As pi-ai: no pings, and errors as errors.
+        if (!onProviderStreamEvent || (event.type as string) === "ping" || event.type === "error") return;
+        observed = observed.then(() => onProviderStreamEvent(event, model));
+        observed.catch(() => {});
+      };
 
       stream.push({ type: "start", partial: output });
       const response = await runClaudeRequest({
@@ -439,14 +452,22 @@ export function streamClaudeCode(
         nativeSystemInjections: nativeTranscript?.systemInjections,
         betas: nativeTranscript ? [NATIVE_TOOL_CHANGES_BETA] : undefined,
         sessionId: options?.cacheRetention === "none" ? undefined : options?.sessionId,
-        onEvent: (event) => translator.event(event),
+        cache: options?.cacheRetention !== "none",
+        onPayload: onPayload && ((payload) => onPayload(payload, model)),
+        onResponse: onResponse && ((answered) => onResponse(answered, model)),
+        onEvent: (event) => {
+          observe(event);
+          translator.event(event);
+        },
         onRateLimit: options?.onRateLimit,
       });
+      await observed;
       translator.finish(
         response.message,
         response.usage,
         response.initialSystemMessages,
         response.precedingSystemMessages,
+        legacyTools,
       );
       output.providerThinkingLevel = response.effort;
       output.diagnostics = [
@@ -470,6 +491,7 @@ export function streamClaudeCode(
       if (output.stopReason === "error" || output.stopReason === "aborted" || output.stopReason === "pending") {
         throw new Error(output.errorMessage || `Claude Code ended with ${output.stopReason}`);
       }
+      response.prime?.();
       stream.push({ type: "done", reason: output.stopReason, message: output });
       stream.end();
     } catch (error) {

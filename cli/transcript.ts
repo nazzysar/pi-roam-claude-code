@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   getInitialSystemMessage,
   renderSystemMessageUpdate,
@@ -57,14 +58,33 @@ export interface NativeTranscriptPlan {
   systemInjections: NativeSystemInjection[];
 }
 
-interface ReplayCarrier {
-  version: 1;
-  message: NativeMessage;
-  projection: AssistantProjection;
+interface CarriedSystem {
   initialSystemMessages?: unknown[];
   /** System messages of the plugin's own (effort, a new date) sent right before this answer. */
   precedingSystemMessages?: Record<string, unknown>[];
 }
+
+/** What versions before 0.3.0 kept with an answer: all of it a second time. */
+interface FullCarrier extends CarriedSystem {
+  version: 1;
+  message: NativeMessage;
+  projection: AssistantProjection;
+}
+
+/** What is kept with an answer to send it again as it came: only what the answer itself doesn't hold. */
+interface SlimCarrier extends CarriedSystem {
+  version: 2;
+  /** Of the answer's projection: one edited since doesn't get its thinking back. */
+  digest: string;
+  /** The API's own fields of a block (`caller`), by the block's index. */
+  extra?: Array<[index: number, fields: Record<string, unknown>]>;
+  /** All blocks, where the answer doesn't make them again. */
+  content?: NativeContentBlock[];
+  /** The request described its tools as versions before 0.3.0 did (`usesLegacyTools`). */
+  legacyTools?: true;
+}
+
+type ReplayCarrier = FullCarrier | SlimCarrier;
 
 interface AssistantProjection {
   text: string;
@@ -193,7 +213,36 @@ function assistantProjection(message: AssistantMessage): AssistantProjection {
 function isReplayCarrier(value: unknown): value is ReplayCarrier {
   if (!value || typeof value !== "object") return false;
   const carrier = value as Partial<ReplayCarrier>;
+  if (carrier.version === 2) return typeof carrier.digest === "string";
   return carrier.version === 1 && !!carrier.message && !!carrier.projection;
+}
+
+function projectionDigest(message: AssistantMessage): string {
+  return createHash("sha256").update(JSON.stringify(assistantProjection(message))).digest("base64url").slice(0, 22);
+}
+
+/** The blocks `carrier` was kept for; none when `message` was edited since. */
+function carriedContent(carrier: ReplayCarrier, message: AssistantMessage): NativeContentBlock[] | undefined {
+  if (carrier.version === 1) {
+    return projectionsEqual(assistantProjection(message), carrier.projection) ? clone(carrier.message.content) : undefined;
+  }
+  if (carrier.digest !== projectionDigest(message)) return undefined;
+  if (carrier.content) return clone(carrier.content);
+  const blocks = canonicalAssistantContent(message);
+  for (const [index, fields] of carrier.extra ?? []) Object.assign(blocks[index] ?? {}, clone(fields));
+  return blocks;
+}
+
+/**
+ * Whether `messages` go on from an answer whose request described its tools as versions before 0.3.0 did. The model's
+ * saved thinking and the cached prompt hold only while the tools stay the same, so such a history keeps that form.
+ */
+export function usesLegacyTools(messages: Message[]): boolean {
+  for (const message of messages.toReversed()) {
+    const carrier = message.role === "assistant" ? replayCarrier(message) : undefined;
+    if (carrier) return carrier.version === 1 || carrier.legacyTools === true;
+  }
+  return false;
 }
 
 function replayCarrier(message: AssistantMessage): ReplayCarrier | undefined {
@@ -302,9 +351,8 @@ function assistantContent(message: AssistantMessage): NativeContentBlock[] {
 
 function nativeAssistantContent(message: AssistantMessage): NativeContentBlock[] {
   const carrier = replayCarrier(message);
-  if (carrier && projectionsEqual(assistantProjection(message), carrier.projection)) {
-    return clone(carrier.message.content);
-  }
+  const carried = carrier && carriedContent(carrier, message);
+  if (carried) return carried;
 
   // A changed projection must not restore stale signed thinking. For messages
   // produced by this provider without a carrier (for example an old session),
@@ -395,6 +443,7 @@ function withoutNullVariant(schema: unknown): unknown {
   return output;
 }
 
+/** How versions before 0.3.0 described a tool's input; for the histories that began with it (`usesLegacyTools`). */
 export function normalizeInputSchema(schema: unknown): Record<string, unknown> {
   const cleaned = withoutNullVariant(schema);
   const normalized: Record<string, unknown> =
@@ -409,13 +458,28 @@ export function normalizeInputSchema(schema: unknown): Record<string, unknown> {
   return normalized;
 }
 
+/**
+ * A tool's input as pi-ai's Anthropic adapter sends it: a value that may be null stays so, and definitions that properties
+ * refer to stay. Anthropic refuses `oneOf`, `allOf` and `anyOf` at the top, so those are left out.
+ */
+function toolInputSchema(schema: unknown): Record<string, unknown> {
+  const { properties, required, ...rest } = (schema ?? {}) as Record<string, unknown>;
+  const kept = ["additionalProperties", "$schema", "$defs", "definitions"].filter((key) => rest[key] !== undefined);
+  return {
+    type: "object",
+    properties: properties ?? {},
+    required: required ?? [],
+    ...Object.fromEntries(kept.map((key) => [key, rest[key]])),
+  };
+}
+
 export interface ToolManifestEntry {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
 }
 
-export function prepareTools(tools: Tool[]): {
+export function prepareTools(tools: Tool[], legacy = false): {
   manifest: ToolManifestEntry[];
   nativeTools: Array<Record<string, unknown>>;
   /** Claude Code wire name (without `TOOL_PREFIX`) to the Pi tool name. */
@@ -430,18 +494,20 @@ export function prepareTools(tools: Tool[]): {
     if (piNames.has(wireName)) throw new Error(`Duplicate Claude Code tool name: ${wireName}`);
     piNames.set(wireName, tool.name);
     const description = tool.description ?? "";
-    const schema = normalizeInputSchema(tool.parameters);
+    const schema = legacy ? normalizeInputSchema(tool.parameters) : toolInputSchema(tool.parameters);
     manifest.push({ name: wireName, description, inputSchema: schema });
     nativeTools.push({
       name: `${TOOL_PREFIX}${wireName}`,
       description,
+      // Arguments come as they are written, not once a value is whole.
+      ...(legacy ? {} : { eager_input_streaming: true }),
       input_schema: schema,
     });
   }
   return { manifest, nativeTools, piNames };
 }
 
-function nativeSystemBlocks(message: SystemMessage): Array<Record<string, unknown>> {
+function nativeSystemBlocks(message: SystemMessage, legacyTools: boolean): Array<Record<string, unknown>> {
   const blocks: Array<Record<string, unknown>> = [];
   const text = renderSystemMessageUpdate(message);
   if (text) blocks.push({ type: "text", text: sanitizeSurrogates(text) });
@@ -455,7 +521,7 @@ function nativeSystemBlocks(message: SystemMessage): Array<Record<string, unknow
       tool: { type: "tool_reference", name: `${TOOL_PREFIX}${wireToolName(tool.name)}` },
     });
   }
-  for (const definition of prepareTools(added).nativeTools) {
+  for (const definition of prepareTools(added, legacyTools).nativeTools) {
     blocks.push({ type: "tool_addition", tool: { type: "tool_definition", definition } });
   }
   return blocks;
@@ -469,12 +535,13 @@ function nativeSystemBlocks(message: SystemMessage): Array<Record<string, unknow
 export function prepareNativeTranscript(
   messages: Message[],
   supported: boolean,
+  legacyTools = false,
 ): NativeTranscriptPlan | undefined {
   const initial = getInitialSystemMessage(messages);
   const initialTools = initial?.toolsAdded ?? [];
   if (!supported || initialTools.length === 0) return undefined;
 
-  const initialNative = prepareTools(initialTools).nativeTools;
+  const initialNative = prepareTools(initialTools, legacyTools).nativeTools;
   initialNative.at(-1)!.cache_control = { type: "ephemeral", ttl: "1h" };
 
   const systemInjections: NativeSystemInjection[] = [];
@@ -488,7 +555,7 @@ export function prepareNativeTranscript(
   for (let index = 1; index < messages.length; index++) {
     const message = messages[index]!;
     if (message.role === "system") {
-      const blocks = nativeSystemBlocks(message);
+      const blocks = nativeSystemBlocks(message, legacyTools);
       if (blocks.length) pending.push(blocks);
     } else if (message.role === "assistant" && assistantContent(message).length > 0) {
       flush(assistantOrdinal);
@@ -526,6 +593,7 @@ export function buildExtraBody(
   const caps = capabilities ?? resolveModelCapabilities(modelId);
   const body: Record<string, unknown> = { tools: nativeTools };
   if (options?.maxTokens !== undefined) body.max_tokens = options.maxTokens;
+  if (options?.toolChoice !== undefined && nativeTools.length > 0) body.tool_choice = { type: options.toolChoice };
 
   const effort = requestedEffort(options, caps);
   // With markers the level is set per message (`rewriteInitialRequest`). The top-level one is part of the cached prompt,
@@ -570,20 +638,36 @@ export function buildExtraBody(
   return body;
 }
 
+/** The fields `block` has besides those of `made`; `undefined` when what both have differs. */
+function extraFields(block: NativeContentBlock, made: NativeContentBlock | undefined): Record<string, unknown> | undefined {
+  if (!made) return undefined;
+  const own = made as Record<string, unknown>;
+  if (Object.entries(own).some(([key, value]) => !isDeepStrictEqual(value, block[key]))) return undefined;
+  return Object.fromEntries(Object.entries(block).filter(([key]) => !(key in own)));
+}
+
 export function makeReplayDiagnostic(
   message: NativeMessage,
   output: AssistantMessage,
   initialSystemMessages?: unknown[],
   precedingSystemMessages?: Record<string, unknown>[],
+  legacyTools = false,
 ) {
+  const content = message.content.filter(Boolean);
+  const made = canonicalAssistantContent(output);
+  const extra = made.length === content.length ? content.map((block, index) => extraFields(block, made[index])) : [undefined];
+  const same = extra.every((fields) => fields !== undefined);
+  const fields = same ? extra.flatMap((each, index) => (Object.keys(each).length ? [[index, clone(each)] as const] : [])) : [];
   return {
     type: NATIVE_REPLAY_DIAGNOSTIC,
     timestamp: Date.now(),
     details: {
       carrier: {
-        version: 1,
-        message: clone(message),
-        projection: assistantProjection(output),
+        version: 2,
+        digest: projectionDigest(output),
+        ...(same ? {} : { content: clone(content) }),
+        ...(fields.length ? { extra: fields } : {}),
+        ...(legacyTools ? { legacyTools } : {}),
         ...(initialSystemMessages ? { initialSystemMessages: clone(initialSystemMessages) } : {}),
         ...(precedingSystemMessages ? { precedingSystemMessages: clone(precedingSystemMessages) } : {}),
       },

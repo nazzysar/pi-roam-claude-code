@@ -991,7 +991,7 @@ describe("CLI integration with fake-claude.mjs", () => {
 			const text3 = turn3.content.find((b) => b.type === "text")?.text ?? "";
 			assert.ok(text3.startsWith(`pid ${pidMatch[1]},`), "expected warm process reuse with same PID");
 
-			// 3. Bare tool name is exposed to Pi without prefix and stored in replay carrier WITH prefix.
+			// 3. Bare tool name is exposed to Pi without prefix and replayed WITH prefix.
 			const toolMsg = await collectStream(
 				streamClaudeCode(
 					model,
@@ -1013,8 +1013,9 @@ describe("CLI integration with fake-claude.mjs", () => {
 			const toolBlock = toolMsg.content.find((b) => b.type === "toolCall");
 			assert.equal(toolBlock?.name, "bash");
 			const replay = toolMsg.diagnostics?.find((d) => d.type === NATIVE_REPLAY_DIAGNOSTIC);
-			const carrier = (replay?.details as { carrier: { message: { content: Array<{ name?: string }> } } }).carrier;
-			assert.equal(carrier.message.content[0]?.name, "mcp__pi__bash");
+			assert.ok(replay);
+			const frames = prepareFrames([toolMsg, { role: "user", content: "go on", timestamp: 3 }]);
+			assert.equal((frames[0]!.message.content[0] as { name?: string }).name, "mcp__pi__bash");
 
 			// 4. Usage credits guard fails with non-retryable billing message unless allowed.
 			const paidFail = await collectStream(

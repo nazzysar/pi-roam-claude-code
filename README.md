@@ -28,7 +28,10 @@ Owners may also inspect `nazzysar.claude-code.machine` (`ClaudeMachine`) before 
 - **Proxies:** Requests to Anthropic follow `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` of the Pi server's environment, through an encrypted tunnel. The `claude` process always reaches the local relay directly.
 - **Failures:** A request too large for the API (HTTP 413) has Pi compact. A plan limit that Claude Code reports as used up ends the turn with its reset time instead of being retried; other rate limits are retried. The timeout counts from the last sign of life from Anthropic, its pings included.
 - **Inert tools & isolated folders:** Claude Code runs with built-in tools disabled (`--tools ""`) in an isolated per-user temp directory (`0700` on POSIX) and receives Pi's tool definitions through an inert MCP server that rejects any direct tool execution.
-- **Warm process pooling:** Up to two warm `claude` processes per worker are reused for up to five minutes across linear text turns and discarded after tool calls, invisible answers, history mismatches, or plugin reload.
+- **Warm process pooling:** Up to two warm `claude` processes per worker are reused for up to five minutes across linear text turns and discarded after invisible answers, history mismatches, or plugin reload. After a tool call the process is replaced by a new one, started and given the history while Pi runs the tools; it sends nothing until the next request.
+- **Prompt cache:** Entries are kept for one hour, as Claude Code does on a plan, whether Pi asks for short or long retention; nothing is marked where Pi asks for none. Pi's cache settings and cache warming are therefore not offered for these models.
+- **Conversations from earlier versions:** Claude Code's environment message and the form of the tool definitions stay as they were when a conversation began. Newer forms apply to new conversations, or once a compaction left none of the earlier answers.
+- **Not passed on:** `strict` tool schemas (`constrainedSampling`), which Pi treats as a preference; a tool that requires them runs without.
 - **Thinking & effort compatibility:** Adaptive/effort models send effort clamped to each model's supported effort levels; models that take effort per message get a marker when the level changes, in place of Claude Code's own, and keep it there in later requests (a change between tool calls waits for the next user message); legacy non-effort models (such as Haiku 4.5 and Opus 4.5) use budget-based extended thinking instead of `output_config.effort`. Thinking that no longer matches its history, such as after a compaction, is dropped by the API and reported in the answer's `anthropic_input_transformations` diagnostic.
 
 ## Usage & billing guard
@@ -41,6 +44,7 @@ Owners may also inspect `nazzysar.claude-code.machine` (`ClaudeMachine`) before 
 
 - Implements `pi.providers.model-provider` (`ClaudeModels`), so Pi Roam's native model picker, session harness, and third-party provider UI plugins (such as `nazzysar.model-visibility`) work without custom integration.
 - Contributes normalized 5-hour and weekly plan limits to `nazzysar.usage`'s optional `nazzysar.usage.providers` (v1) registry on both server (Global providers) and worker (session-scoped providers). Inert when `nazzysar.usage` is not installed.
+- Runs Pi's request hooks. `beforeProviderRequest` gets the request body as it goes to Anthropic (Claude Code's own fields included, such as the account's id in `metadata`) and may return another one; `betas` in it are sent in the header.
 - Exposes `ClaudeModels` (`cli`, `usage`, `about`, `command`) and `ClaudeMachine` in `./contract` (`contract.ts`) for other plugins to read status or usage readings.
 
 ## Verification

@@ -2,14 +2,14 @@
 import assert from "node:assert/strict";
 import * as http from "node:http";
 import type { AddressInfo } from "node:net";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { AssistantMessage, Message, TranscriptContext } from "@earendil-works/pi-roam/v1/worker";
 import { closeClaudeProcesses } from "../cli/claude-cli.ts";
-import { type DiscoveredClaudeModel, modelFromDiscovery } from "../cli/model-catalog.ts";
+import { type DiscoveredClaudeModel, modelFromDiscovery, setAnthropicModels } from "../cli/model-catalog.ts";
 import { streamClaudeCode } from "../cli/stream.ts";
 
 export const FAKE_CLAUDE = join(dirname(fileURLToPath(import.meta.url)), "fake-claude.mjs");
@@ -23,6 +23,24 @@ export const OPUS: DiscoveredClaudeModel = {
 	supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
 	supportsAdaptiveThinking: true,
 };
+
+/** pi-ai's definition, as far as it counts here: tools and effort can change in the middle of a conversation. */
+setAnthropicModels([
+	{
+		id: "claude-opus-5-6",
+		name: "Claude Opus 5.6",
+		api: "anthropic-messages",
+		provider: "anthropic",
+		baseUrl: "https://api.anthropic.com",
+		reasoning: true,
+		thinkingLevelMap: { minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "max", off: null },
+		compat: { forceAdaptiveThinking: true, supportsMidConvoToolChanges: true, supportsMidConvoEffort: true },
+		input: ["text", "image"],
+		cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25 },
+		contextWindow: 1_000_000,
+		maxTokens: 128_000,
+	},
+]);
 
 export type Body = {
 	readonly system: Array<Record<string, unknown>>;
@@ -81,12 +99,15 @@ export const refuses =
 /** The API, the bodies it got, and `ask`: one request with `messages`, answered by `answer`. */
 export async function fakeApi(t: TestContext) {
 	const bodies: Body[] = [];
+	/** The beta features each request named. */
+	const betas: string[] = [];
 	let answer: Answer = says("ok");
 	const server = http.createServer(async (request, response) => {
 		const chunks: Buffer[] = [];
 		for await (const chunk of request) chunks.push(chunk as Buffer);
 		const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Body;
 		bodies.push(body);
+		betas.push(String(request.headers["anthropic-beta"] ?? ""));
 		await answer(response, (event) => void response.write(`data: ${JSON.stringify(event)}\n\n`), body);
 	});
 	await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -119,5 +140,8 @@ export async function fakeApi(t: TestContext) {
 		// As a session keeps it.
 		return JSON.parse(JSON.stringify(last)) as AssistantMessage;
 	};
-	return { ask, bodies, events, folder, url };
+		/** How many processes were started for turns. */
+	const starts = async () =>
+		(await readFile(join(folder, "calls"), "utf8")).split("\n").filter((line) => line.includes('"kind":"turns"')).length;
+	return { ask, betas, bodies, events, folder, starts, url };
 }

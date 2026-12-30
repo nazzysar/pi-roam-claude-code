@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.3.0]
+
+- The process for the turn after a tool call starts while Pi runs the tools, and takes the history then. The next request goes out in about 10 ms instead of 175 ms, or 500 ms in long sessions, once the tools took longer than that start. It only uses one of the two places for warm processes when one is free.
+- Fixed the model being told it works in the plugin's own empty folder, and that this is no git repository. Those lines of Claude Code's environment message are left out in new conversations.
+- Tools are described as Pi's own Anthropic adapter does: a value that may be `null` stays so, shared definitions (`$defs`) and `additionalProperties` are kept, and arguments stream in as they are written (`eager_input_streaming`).
+- Conversations begun on an earlier version keep their environment message and their tools' earlier form, as a change would drop the model's saved thinking and the prompt cache.
+- Pi's hooks on a request work: `onPayload` (other plugins' `beforeProviderRequest`), `onResponse` and `onProviderStreamEvent`; so does `toolChoice`.
+- A request for which Pi asks no caching (`cacheRetention: "none"`, as a compaction) marks nothing for the prompt cache, so it no longer pays for a one-hour entry.
+- The data kept to replay an answer holds only what the answer itself doesn't, about a tenth of its earlier size. Going back to an earlier version works, but that version can't read this data: it drops the saved thinking of answers given on 0.3.0.
+- Tests run Pi Roam's own cases for model providers (`modelProviderCases`).
+
 ## [0.2.3]
 
 - Fixed tool calls cut off by the token limit, or with malformed arguments, being retried as network failures. A cut-off answer now ends as `length`; malformed arguments reach Pi as `argumentsError`, and the model is told. Neither call runs with the part that arrived.

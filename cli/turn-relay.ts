@@ -144,6 +144,12 @@ export class AnthropicCapture {
   }
 }
 
+/** An HTTP response's status and headers, as pi-ai's `onResponse` gets them. */
+export interface RelayResponse {
+  status: number;
+  headers: Record<string, string>;
+}
+
 interface Destroyable {
   destroy(error?: Error): void;
 }
@@ -233,7 +239,9 @@ export class TurnRelay {
   private turnAbort = new AbortController();
   private baseUrl?: string;
   /** A request gets the one that was set when it came in, not when its body was read. */
-  transformRequest?: (body: Buffer) => Buffer;
+  transformRequest?: (body: Buffer) => Buffer | Promise<Buffer>;
+  /** Told of the turn's response before its body is read. */
+  onResponse?: (response: RelayResponse) => void | Promise<void>;
   private requestBetas: string[] = [];
 
   private readonly timeoutMs: number;
@@ -243,7 +251,7 @@ export class TurnRelay {
     upstream = "https://api.anthropic.com",
     timeoutMs = 180_000,
     onEvent?: (event: AnthropicStreamEvent) => void,
-    transformRequest?: (body: Buffer) => Buffer,
+    transformRequest?: (body: Buffer) => Buffer | Promise<Buffer>,
     requestBetas: string[] = [],
     /** Whose proxy settings the request to Anthropic follows. */
     env: Record<string, string | undefined> = {},
@@ -273,8 +281,9 @@ export class TurnRelay {
   /** Arm the persistent relay for one new Claude turn. */
   beginTurn(
     onEvent?: (event: AnthropicStreamEvent) => void,
-    transformRequest?: (body: Buffer) => Buffer,
+    transformRequest?: (body: Buffer) => Buffer | Promise<Buffer>,
     requestBetas: string[] = [],
+    onResponse?: (response: RelayResponse) => void | Promise<void>,
   ): void {
     if (this.closed) throw new Error("Claude Code turn relay is closed");
     if (this.active.size > 0) throw new Error("Claude Code turn relay still has an active request");
@@ -289,6 +298,8 @@ export class TurnRelay {
     this.requestBody = undefined;
     this.transformRequest = transformRequest;
     this.requestBetas = requestBetas;
+    this.onResponse = onResponse;
+    this.lastActivity = 0;
     this.cancelled = false;
     this.turnAbort = new AbortController();
   }
@@ -380,7 +391,7 @@ export class TurnRelay {
     let upstreamRequest: http.ClientRequest | undefined;
     try {
       let body = await this.readBody(request);
-      if (transform) body = transform(body);
+      if (transform) body = await transform(body);
       this.requestBody = Buffer.from(body);
       if (this.cancelled) {
         if (!response.headersSent) response.writeHead(499).end();
@@ -456,6 +467,11 @@ export class TurnRelay {
       this.status = upstreamResponse.statusCode;
       this.requestId =
         String(upstreamResponse.headers["request-id"] ?? upstreamResponse.headers["x-request-id"] ?? "") || undefined;
+
+      const headersOf = Object.entries(upstreamResponse.headers).flatMap(([name, value]) =>
+        value === undefined ? [] : [[name, Array.isArray(value) ? value.join(", ") : value] as const],
+      );
+      await this.onResponse?.({ status: upstreamResponse.statusCode ?? 0, headers: Object.fromEntries(headersOf) });
 
       const responseHeaders: http.OutgoingHttpHeaders = {};
       for (const [name, value] of Object.entries(upstreamResponse.headers)) {

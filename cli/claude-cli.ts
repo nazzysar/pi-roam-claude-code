@@ -20,7 +20,7 @@ import {
   type NativeUsage,
 } from "./native-types.ts";
 import type { CarriedSystemMessages, NativeSystemInjection, ToolManifestEntry } from "./transcript.ts";
-import { TurnRelay } from "./turn-relay.ts";
+import { type RelayResponse, TurnRelay } from "./turn-relay.ts";
 
 export const INSTALL_HINT =
   "Claude Code is not installed. Install it with `npm install -g @anthropic-ai/claude-code` " +
@@ -75,6 +75,11 @@ export interface RunClaudeInput {
   nativeSystemInjections?: NativeSystemInjection[];
   /** Beta features appended to Claude Code's own request header by the turn relay. */
   betas?: string[];
+  /** Whether the request marks what Anthropic is to cache; `false` for one whose prompt never comes again. */
+  cache?: boolean;
+  /** Pi's hook on the request's body as it is sent; what it returns goes instead. */
+  onPayload?: (payload: unknown) => unknown;
+  onResponse?: (response: RelayResponse) => void | Promise<void>;
   onEvent?: (event: AnthropicStreamEvent) => void;
   /** Each reading of the plan's limits as it comes, also in a turn that fails. */
   onRateLimit?: (info: RateLimitInfo) => void;
@@ -101,6 +106,11 @@ export interface RunClaudeOutput {
   effort?: string;
   /** Latest plan-limit status Claude Code reported for this turn. */
   rateLimit?: RateLimitInfo;
+  /**
+   * Starts the next turn's process while Pi runs the tools `message` calls; for once `message` is as later requests will
+   * have it. None where that turn doesn't come, or can't use it.
+   */
+  prime?: () => void;
 }
 
 function configuredCommand(env: Record<string, string | undefined>): string {
@@ -1129,6 +1139,35 @@ function effortInForce(messages: NativeRequestMessage[], topLevel: string | unde
   return inForce;
 }
 
+const RUN_FOLDER_LINE = /^[ \t]*(?:- )?(?:(?:Primary )?working directory|Is a git repository|Is directory a git repo): .*(?:\n|$)/gimu;
+
+/**
+ * Without the lines on the folder the command runs in: an empty one of the plugin's (`emptyFolder`), not the one the
+ * agent works in, which Pi tells the model itself.
+ */
+function withoutRunFolder(message: NativeRequestMessage): NativeRequestMessage {
+  const cleaned = (text: string) => text.replace(RUN_FOLDER_LINE, "");
+  if (typeof message.content === "string") return { ...message, content: cleaned(message.content) };
+  if (!Array.isArray(message.content)) return message;
+  const content = message.content.map((block) =>
+    isBlock(block) && block.type === "text" && typeof block.text === "string"
+      ? { ...block, text: cleaned(block.text) }
+      : block,
+  );
+  return { ...message, content };
+}
+
+/** Takes every mark for the cache off the request. */
+function removeCacheBreakpoints(payload: { system?: unknown; tools?: unknown; messages?: NativeRequestMessage[] }): void {
+  const blocks = [payload.system, payload.tools, ...(payload.messages ?? []).map(({ content }) => content)];
+  for (const block of blocks.flatMap((each): unknown[] => (Array.isArray(each) ? each : []))) {
+    if (!isBlock(block)) continue;
+    // Block level only: a key of that name inside a call's input or a tool's schema is somebody's data.
+    delete block.cache_control;
+    if (block.type === "tool_result") block.content = withoutCacheControl(block.content);
+  }
+}
+
 /** Without the effort Claude Code put on `message`; nothing when it held only that. */
 function withoutEffort(message: NativeRequestMessage): NativeRequestMessage[] {
   if (message.role !== "system" || message.output_config === undefined) return [message];
@@ -1142,6 +1181,10 @@ export interface RewriteOptions {
   carriedSystemMessages?: CarriedSystemMessages;
   effort?: EffortLevel;
   effortMarkers?: boolean;
+  /** The command runs in a folder of the plugin's own, which the model isn't told of. */
+  hidesFolder?: boolean;
+  /** Whether to mark what Anthropic is to cache; so unless `false`. */
+  cache?: boolean;
   onRebuild?: (reason: string) => void;
 }
 
@@ -1199,6 +1242,8 @@ export function rewriteInitialRequest(
   const fromCommand = messages!.some((message) => message.output_config !== undefined);
   const leadingEnd = leadingSystemEnd(messages!);
   let leading = messages!.slice(1, leadingEnd);
+  // Only where a history starts: one that was told the folder goes on with it, for the thinking signed after it.
+  if (options.hidesFolder) leading = leading.map(withoutRunFolder);
   // Effort can't be marked while thinking is off.
   const thinks = effort !== undefined && payload.thinking?.type !== "disabled";
   const carriesEffort = (initialSystemMessages as NativeRequestMessage[] | undefined)?.some(
@@ -1246,7 +1291,8 @@ export function rewriteInitialRequest(
   payload.messages = messages;
   if (nativeSystemInjections) normalizeLeadingSystemCache(payload.system);
   if (initialSystemMessages?.length || nativeSystemInjections || rebuilt) setReplayCacheBreakpoints(messages);
-  enforceMaxCacheBreakpoints(payload);
+  if (options.cache === false) removeCacheBreakpoints(payload);
+  else enforceMaxCacheBreakpoints(payload);
 
   const betas: string[] = [];
   if (messages.some((message) => message.output_config !== undefined)) betas.push(EFFORT_MARKERS_BETA);
@@ -1262,6 +1308,8 @@ export function rewriteInitialRequest(
 
 const CLAUDE_PROCESS_MAX_AGE_MS = 5 * 60 * 1_000;
 const MAX_CACHED_CLAUDE_PROCESSES = 2;
+/** How long each step of a process started ahead may take; the turn it is for waits for it. */
+const PRIME_TIMEOUT_MS = 10_000;
 
 interface ClaudeLaunchPlan {
   env: Record<string, string>;
@@ -1316,6 +1364,8 @@ function launchPlan(input: RunClaudeInput): ClaudeLaunchPlan {
 
 class ClaudeProcess {
   busy = false;
+  /** Started ahead, and still taking the history (`primeProcess`). */
+  priming = false;
   readonly createdAt = Date.now();
   lastUsed = this.createdAt;
 
@@ -1517,6 +1567,46 @@ class ClaudeProcess {
     return this.delivered || (this.relay.used && !this.refused);
   }
 
+  /** Waits until the command took a message that asks for no answer. `failure`: why its request was refused, if it sent one. */
+  private async taken(signal: AbortSignal | undefined, timeoutMs: number, failure: () => string | undefined): Promise<void> {
+    for (;;) {
+      const event = await this.queue.next(signal, timeoutMs);
+      if (!event) throw await this.exitError("Claude Code exited before acknowledging history replay");
+      if (event.type !== "result") continue;
+      const refused = failure();
+      if (refused) throw new Error(`Claude Code request rewrite failed: ${refused}. ${STUCK_HINT}`);
+      if (event.num_turns !== 0 || event.is_error) {
+        throw new Error(`Claude Code rejected zero-turn history replay. ${STUCK_HINT}`);
+      }
+      return;
+    }
+  }
+
+  /** Gives a new process the history up to `message`, the answer to `input`, so that the turn after it can start at once. */
+  async prime(input: RunClaudeInput, message: NativeMessage): Promise<void> {
+    const answer: NativeFrame = {
+      type: "assistant",
+      message: { role: "assistant", content: message.content, model: message.model ?? input.model },
+    };
+    const frames = [...input.frames, answer];
+    // It has nothing to ask yet.
+    let refused: string | undefined;
+    this.relay.beginTurn(undefined, () => {
+      refused = "Claude Code sent a request before it had the whole history";
+      throw new Error(refused);
+    });
+    try {
+      for (const frame of frames) {
+        const history: NativeFrame = frame.type === "user" ? { ...frame, shouldQuery: false } : frame;
+        await writeFrame(this.child, history, undefined, PRIME_TIMEOUT_MS);
+        if (frame.type === "user") await this.taken(undefined, PRIME_TIMEOUT_MS, () => refused);
+      }
+      this.tipHash = frameHistoryHash(frames);
+    } finally {
+      this.relay.finishTurn();
+    }
+  }
+
   async run(input: RunClaudeInput, continuation: boolean): Promise<RunClaudeOutput> {
     if (!this.isAlive()) throw new Error("Claude Code process is no longer available");
     input.signal?.throwIfAborted();
@@ -1530,9 +1620,20 @@ class ClaudeProcess {
       input.onEvent?.(event);
     };
     let rewriteFailure: string | undefined;
+    /** A hook of Pi's that failed: its own error ends the turn. */
+    let hookFailure: { readonly error: unknown } | undefined;
+    const hooked = async <T>(call: () => T | Promise<T>): Promise<T> => {
+      try {
+        return await call();
+      } catch (error) {
+        hookFailure = { error };
+        throw error;
+      }
+    };
     let rebuilt: string | undefined;
     let rewritten: RewrittenRequest | undefined;
-    const transform = (asked: boolean) => (body: Buffer) => {
+    const { onPayload, onResponse } = input;
+    const transform = (asked: boolean) => async (body: Buffer) => {
       try {
         // An old Claude Code asks while it only takes the history. That answer would be paid for and thrown away.
         if (!asked) throw new Error("Claude Code sent a request before it had the whole history");
@@ -1542,18 +1643,28 @@ class ClaudeProcess {
           carriedSystemMessages: input.carriedSystemMessages,
           effort: input.effort,
           effortMarkers: input.effortMarkers,
+          hidesFolder: input.cwd === undefined,
+          cache: input.cache,
           // A warm process is refused: a fresh one, which replays Pi's history, is tried first.
           onRebuild: continuation ? undefined : (reason) => (rebuilt = reason),
         });
         this.relay.requireBetas(rewritten.betas);
-        return rewritten.body;
       } catch (error) {
         this.refused = true;
         rewriteFailure = error instanceof Error ? error.message : String(error);
         throw error;
       }
+      const { body: sent } = rewritten;
+      if (!onPayload) return sent;
+      const replaced = await hooked(() => onPayload(JSON.parse(sent.toString("utf8"))));
+      if (replaced === undefined) return sent;
+      // Where pi-ai's own body names its betas; here they go in the header.
+      const { betas, ...rest } = replaced as Record<string, unknown>;
+      if (Array.isArray(betas)) this.relay.requireBetas(betas.map(String));
+      return Buffer.from(JSON.stringify({ ...rest, stream: true }));
     };
-    this.relay.beginTurn(deliver, transform(false), input.betas);
+    const responded = onResponse && ((response: RelayResponse) => hooked(() => onResponse(response)));
+    this.relay.beginTurn(deliver, transform(false), input.betas, responded);
 
     const abort = () => {
       this.relay.abort();
@@ -1571,23 +1682,8 @@ class ClaudeProcess {
       for (const frame of frames) {
         if (frame.type === "user" && frame.shouldQuery !== false) this.relay.transformRequest = transform(true);
         const uuid = await writeFrame(this.child, frame, input.signal, this.timeoutMs);
-        if (frame.shouldQuery === false) {
-          for (;;) {
-            const event = await this.queue.next(input.signal, this.timeoutMs);
-            if (!event) throw await this.exitError("Claude Code exited before acknowledging history replay");
-            if (event.type === "result") {
-              if (rewriteFailure) {
-                throw new Error(`Claude Code request rewrite failed: ${rewriteFailure}. ${STUCK_HINT}`);
-              }
-              if (event.num_turns !== 0 || event.is_error) {
-                throw new Error(`Claude Code rejected zero-turn history replay. ${STUCK_HINT}`);
-              }
-              break;
-            }
-          }
-        } else {
-          turnUuid = uuid;
-        }
+        if (frame.shouldQuery === false) await this.taken(input.signal, this.timeoutMs, () => rewriteFailure);
+        else turnUuid = uuid;
       }
 
       for (;;) {
@@ -1704,6 +1800,7 @@ class ClaudeProcess {
         rateLimit,
       };
     } catch (error) {
+      if (hookFailure && !input.signal?.aborted) throw hookFailure.error;
       // Whatever else went wrong: an answer paid from usage credits must not be tried again.
       if (rateLimit?.isUsingOverage === true && !usageCreditsAllowed({ ...process.env, ...input.env })) {
         throw usageCreditsChargeError(rateLimit);
@@ -1785,11 +1882,73 @@ async function discardProcess(acquired: AcquiredProcess): Promise<void> {
   await worker.close();
 }
 
+/** The processes being started ahead, by session, until they are ready or failed. */
+const primings = new Map<string, Promise<void>>();
+
+/**
+ * Starts the process for the turn after a tool call while the tools run, as the one that made the call can't go on
+ * (`commit`): the next request then waits neither for its start nor for the history. It takes a free place only, asks
+ * nothing of Anthropic, and is closed like any other when the next request isn't what it was started for.
+ */
+function primeProcess(input: RunClaudeInput, message: NativeMessage): void {
+  const sessionId = input.sessionId;
+  if (!sessionId || !keeping || primings.has(sessionId)) return;
+  // The turn's own signal ends with the turn.
+  const ahead: RunClaudeInput = { ...input, signal: undefined };
+  const work = async () => {
+    const worker = await withManagerLock(async () => {
+      if (!keeping || processCache.has(sessionId) || processCache.size >= MAX_CACHED_CLAUDE_PROCESSES) return undefined;
+      const created = await ClaudeProcess.create(ahead, launchPlan(ahead));
+      created.busy = true;
+      created.priming = true;
+      processCache.set(sessionId, created);
+      return created;
+    });
+    if (!worker) return;
+    const ready = await worker.prime(ahead, message).then(
+      () => true,
+      () => false,
+    );
+    const kept = await withManagerLock(() => {
+      worker.priming = false;
+      if (processCache.get(sessionId) !== worker) return false;
+      if (!ready || !keeping || !worker.isAlive()) {
+        processCache.delete(sessionId);
+        return false;
+      }
+      worker.busy = false;
+      worker.armExpiryTimer(() => void expireProcess(sessionId, worker));
+      return true;
+    });
+    if (!kept) await worker.close();
+  };
+  // A failure costs nothing: the next request starts its own process, and says what is wrong.
+  const priming = work()
+    .catch(() => {})
+    .finally(() => primings.delete(sessionId));
+  primings.set(sessionId, priming);
+}
+
+/** Waits for the process being started ahead for `sessionId`, if any, or until `signal` ends. */
+async function primed(sessionId: string | undefined, signal: AbortSignal | undefined): Promise<void> {
+  const priming = sessionId ? primings.get(sessionId) : undefined;
+  if (!priming) return;
+  const over = new AbortController();
+  const aborted = signal && once(signal, "abort", { signal: over.signal }).catch(() => {});
+  try {
+    await Promise.race([priming, ...(aborted ? [aborted] : [])]);
+  } finally {
+    over.abort();
+  }
+  signal?.throwIfAborted();
+}
+
 async function acquireProcess(
   input: RunClaudeInput,
   plan: ClaudeLaunchPlan,
   allowContinuation: boolean,
 ): Promise<AcquiredProcess> {
+  await primed(input.sessionId, input.signal);
   return withManagerLock(async () => {
     const sessionId = input.sessionId;
     const cached = sessionId ? processCache.get(sessionId) : undefined;
@@ -1846,7 +2005,9 @@ export async function closeClaudeProcesses(sessionId?: string): Promise<void> {
     processCache.clear();
     return all;
   });
-  await Promise.allSettled(workers.filter((worker) => !worker.busy).map((worker) => worker.close()));
+  await Promise.allSettled(
+    workers.filter((worker) => !worker.busy || worker.priming).map((worker) => worker.close()),
+  );
 }
 
 /** Test/debug visibility without exposing child processes themselves. */
@@ -1877,6 +2038,10 @@ async function runClaudeRequestInternal(
       });
     } else {
       await discardProcess(acquired);
+      const calls = output.message.stop_reason === "tool_use";
+      if (calls && acquired.retained && output.relay.rebuilt === undefined) {
+        output.prime = () => primeProcess(input, output.message);
+      }
     }
     return output;
   } catch (error) {
