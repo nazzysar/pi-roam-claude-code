@@ -27,6 +27,9 @@ export interface ModelCapabilities {
   readonly supportsNativeToolChanges: boolean;
   /** Whether effort can change per message, so the cached top-level value stays fixed. */
   readonly supportsEffortMarkers: boolean;
+  /** pi-ai's definition of the model's output limit and context window; absent where it has none. */
+  readonly maxTokens: number | undefined;
+  readonly contextWindow: number | undefined;
 }
 
 // pi-ai's Anthropic definitions, given by whoever loaded that provider (`setAnthropicModels`).
@@ -237,6 +240,8 @@ export function resolveModelCapabilities(
       supportsDisabledThinking: builtin ? builtin.thinkingLevelMap?.off !== null : !adaptive,
       supportsNativeToolChanges: builtin?.compat?.supportsMidConvoToolChanges === true,
       supportsEffortMarkers: adaptive && builtin?.compat?.supportsMidConvoEffort === true,
+      maxTokens: builtin?.maxTokens,
+      contextWindow: builtin?.contextWindow,
     };
   }
   const canonical = canonicalRoute(modelId);
@@ -253,6 +258,8 @@ export function resolveModelCapabilities(
     supportsDisabledThinking: supportsDisabledThinking(modelId),
     supportsNativeToolChanges: supportsNativeToolChanges(modelId),
     supportsEffortMarkers: adaptive && builtin?.compat?.supportsMidConvoEffort === true,
+    maxTokens: builtin?.maxTokens,
+    contextWindow: builtin?.contextWindow,
   };
 }
 

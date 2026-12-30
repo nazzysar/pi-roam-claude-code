@@ -421,6 +421,7 @@ export function streamClaudeCode(
         nativeTranscript?.requestTools ?? preparedTools.nativeTools,
         options,
         caps,
+        context.messages,
       );
       const translator = new EventTranslator(model, output, stream, preparedTools.piNames);
 
