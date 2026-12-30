@@ -2,14 +2,21 @@
 
 Use Claude models in Pi Roam through the locally installed `claude` CLI and that command's own login. Pi Roam owns the conversation transcript and executes all tools; the `claude` process only signs and sends model requests through a local single-use turn relay.
 
+This is an unofficial community plugin, not affiliated with Anthropic or Earendil. It builds on the work of [Daniel Griesser and Armin Ronacher](#credits).
+
 Whoever may write to agents that have this provider uses the login of the `claude` command on the Pi's machine.
 
 ## Setup
 
 1. Install [Claude Code](https://code.claude.com/docs) on the machine running Pi Roam and sign in with `claude auth login`.
-2. Install this plugin:
+2. Install this plugin (Pi Roam 1.12 or later):
    ```sh
-   cd plugins/claude-code
+   pi-roam plugin install git:github.com/nazzysar/pi-roam-claude-code@v0.3.1
+   ```
+   Or from a checkout, to change it yourself:
+   ```sh
+   git clone https://github.com/nazzysar/pi-roam-claude-code.git
+   cd pi-roam-claude-code
    npm ci --ignore-scripts
    pi-roam plugin check .
    pi-roam plugin install "$PWD"
@@ -52,13 +59,22 @@ Owners may also inspect `nazzysar.claude-code.machine` (`ClaudeMachine`) before 
 
 ## Verification
 
+Needs Node.js 26.15.1 or later. The tests use a stand-in for the `claude` command: no login, no network.
+
 ```sh
-cd plugins/claude-code
 npm ci --ignore-scripts
 npm run check
 npm test
 ```
 
+## Credits
+
+- **[Daniel Griesser (HazAT)](https://github.com/HazAT)** wrote the Pi Roam plugin this one is derived from: [`claude-code` in HazAT/ultimate](https://github.com/HazAT/ultimate/tree/roam/plugins/claude-code) (MIT). Much of the server, worker, Settings page, `cli/` changes and test stand-in is his.
+- **[Armin Ronacher](https://github.com/mitsuhiko) and contributors** wrote [earendil-works/pi-claude-code](https://github.com/earendil-works/pi-claude-code) (MIT), the original of `cli/` and of its turn relay. [cli/README.md](cli/README.md) names the commit it is based on.
+- **[Simple Icons](https://simpleicons.org)** provides Claude's mark in `claude-mark.tsx` (CC0 1.0). Claude is a trademark of Anthropic.
+
+What this version changes and fixes is in [CHANGELOG.md](CHANGELOG.md).
+
 ## License
 
-MIT ([LICENSE](LICENSE)). Claude's mark (`claude-mark.tsx`) is from [Simple Icons](https://simpleicons.org), CC0 1.0. `cli/` is derived from [earendil-works/pi-claude-code](https://github.com/earendil-works/pi-claude-code) and [HazAT/ultimate](https://github.com/HazAT/ultimate/tree/roam/plugins/claude-code) (MIT, [cli/LICENSE](cli/LICENSE)).
+MIT, with the notices of all authors: [LICENSE](LICENSE) and [cli/LICENSE](cli/LICENSE).

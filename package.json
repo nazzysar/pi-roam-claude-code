@@ -6,6 +6,7 @@
 	"description": "A model provider that sends requests through the claude command installed on the Pi's machine, with that command's own login.",
 	"keywords": ["pi-roam-plugin"],
 	"license": "MIT",
+	"repository": "github:nazzysar/pi-roam-claude-code",
 	"engines": {
 		"node": ">=26.15.1"
 	},

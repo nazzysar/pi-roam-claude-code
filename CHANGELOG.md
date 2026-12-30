@@ -45,7 +45,7 @@
 
 ## [0.1.0]
 
-- Initial standalone release of `nazzysar.claude-code` for Pi Roam 1.12+, inspired by `HazAT/ultimate`'s `claude-code` plugin and `earendil-works/pi-claude-code`.
+- Initial standalone release of `nazzysar.claude-code` for Pi Roam 1.12+, derived from Daniel Griesser's `claude-code` plugin in [HazAT/ultimate](https://github.com/HazAT/ultimate/tree/roam/plugins/claude-code) and Armin Ronacher's [earendil-works/pi-claude-code](https://github.com/earendil-works/pi-claude-code).
 - Self-contained server, worker, and web facets implementing `pi.providers.model-provider` (`ClaudeModels`) and owner-only `ClaudeMachine`, with no external shared-module imports.
 - Incorporated compatibility and bug fixes:
   - Fixed `buildExtraBody` for non-effort/non-adaptive models (Haiku 4.5, Opus 4.5) to use budget-based thinking instead of invalid `output_config.effort`, and clamped effort levels to each model's supported set.
