@@ -14,6 +14,7 @@ export interface DiscoveredClaudeModel {
   supportsEffort?: boolean;
   supportedEffortLevels?: EffortLevel[];
   supportsAdaptiveThinking?: boolean;
+  supportsThinkingOff?: boolean;
   supportsFastMode?: boolean;
   supportsAutoMode?: boolean;
 }
@@ -174,18 +175,33 @@ function builtinEffortLevels(builtin: Model<"anthropic-messages"> | undefined): 
   return levels.length > 0 ? levels : undefined;
 }
 
+/** The map the picker reads: `off: null` hides Off, and the row decides whether it is offered. */
+function thinkingLevelMapFor(
+  map: ClaudeCodeModel["thinkingLevelMap"],
+  supportsThinkingOff: boolean | undefined,
+  reasoning: boolean,
+): ClaudeCodeModel["thinkingLevelMap"] {
+  if (supportsThinkingOff === undefined || !reasoning) return map;
+  if (supportsThinkingOff === false) return { ...map, off: null };
+  if (!map || !("off" in map)) return map;
+  const { off: _off, ...rest } = map;
+  return rest;
+}
+
 function fallbackModel(info: DiscoveredClaudeModel, id: string): ClaudeCodeModel {
   const supported = info.supportedEffortLevels;
-  const thinkingLevelMap = supported?.length
+  const reasoning = info.supportsAdaptiveThinking === true || info.supportsEffort === true;
+  const levels = supported?.length
     ? (Object.fromEntries(supported.map((level) => [level, level])) as ClaudeCodeModel["thinkingLevelMap"])
     : undefined;
+  const thinkingLevelMap = thinkingLevelMapFor(levels, info.supportsThinkingOff, reasoning);
   return {
     id,
     name: `${info.displayName} (Claude Code)`,
     api: API_ID,
     provider: PROVIDER_ID,
     baseUrl: "process://claude-code",
-    reasoning: info.supportsAdaptiveThinking === true || info.supportsEffort === true,
+    reasoning,
     ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
     input: ["text", "image"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -203,8 +219,14 @@ function fromBuiltin(info: DiscoveredClaudeModel, id: string, builtin: Model<"an
     promptCache: _promptCache,
     ...metadata
   } = builtin;
+  const thinkingLevelMap = thinkingLevelMapFor(
+    metadata.thinkingLevelMap,
+    info.supportsThinkingOff,
+    metadata.reasoning === true,
+  );
   return {
     ...metadata,
+    ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
     id,
     name: id === "default" ? `Default (${builtin.name})` : builtin.name,
     api: API_ID,
@@ -235,9 +257,14 @@ export function resolveModelCapabilities(
       supportsAdaptiveThinking: adaptive,
       supportsEffort: effort,
       supportedEffortLevels: levels,
-      // Pi marks models that reject `thinking.type: disabled` with `off: null`. Unknown
-      // adaptive models are assumed to be newer and therefore unable to disable thinking.
-      supportsDisabledThinking: builtin ? builtin.thinkingLevelMap?.off !== null : !adaptive,
+      // The command's row wins where it says; older ones leave it to pi-ai's `off: null`, and
+      // unknown adaptive models are assumed newer and unable to disable thinking.
+      supportsDisabledThinking:
+        typeof discovered.supportsThinkingOff === "boolean"
+          ? discovered.supportsThinkingOff
+          : builtin
+            ? builtin.thinkingLevelMap?.off !== null
+            : !adaptive,
       supportsNativeToolChanges: builtin?.compat?.supportsMidConvoToolChanges === true,
       supportsEffortMarkers: adaptive && builtin?.compat?.supportsMidConvoEffort === true,
       maxTokens: builtin?.maxTokens,

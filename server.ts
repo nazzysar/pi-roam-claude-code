@@ -124,6 +124,15 @@ const Found = claudePlugin.document("found", {
 	checkpointWhen: () => true,
 });
 
+/** Whether thinking can be off, by the row's `value`, apart from `found` so older versions still read that document. */
+const ThinkingOff = claudePlugin.document("thinking-off", {
+	version: 1,
+	schema: obj({ rows: map(bool()) }),
+	initial: () => ({ rows: {} }),
+	persist: true,
+	checkpointWhen: () => true,
+});
+
 const CommandNow = obj({
 	version: str(),
 	path: str(),
@@ -154,7 +163,7 @@ const Usage = claudePlugin.document("usage", {
 });
 
 /** The command on this machine: one object for every provider. */
-const Cli = claudePlugin.local("cli", {
+export const Cli = claudePlugin.local("cli", {
 	version: 1,
 	params: {},
 	members: {
@@ -205,6 +214,12 @@ const kept = (row: DiscoveredClaudeModel): Static<typeof Discovered> => ({
 	...(row.supportsAdaptiveThinking !== undefined && { supportsAdaptiveThinking: row.supportsAdaptiveThinking }),
 });
 
+type StoredRow = Static<typeof Discovered> & { supportsThinkingOff?: boolean };
+
+/** Stored rows with the field the separate document kept, absent where it kept none. */
+const withThinkingOff = (models: readonly Static<typeof Discovered>[], rows: Record<string, boolean>): StoredRow[] =>
+	models.map((row) => (Object.hasOwn(rows, row.value) ? { ...row, supportsThinkingOff: rows[row.value]! } : row));
+
 /**
  * The models offered: those listed last, also while the command can't answer, so that a session's request is refused with
  * the reason and not because its model is gone. Of two rows of one model (`opus` and `opus[1m]`) the plain one
@@ -223,6 +238,7 @@ export function offered({ models }: Pick<Static<typeof FoundNow>, "models">): Mo
 function serveCli(host: FacetHost<PiRoamPrincipal>): void {
 	host.serve(Cli, (_params, self) => {
 		const found = self.document(Found);
+		const thinkingOff = self.document(ThinkingOff);
 		const command = self.document(Command);
 		const usage = self.document(Usage);
 		const schedule = new CheckSchedule();
@@ -275,11 +291,19 @@ function serveCli(host: FacetHost<PiRoamPrincipal>): void {
 				draft.env = env;
 			}, BACKGROUND_CONTEXT);
 			if (state !== "ready") return false;
-			const models = (await discoverClaudeModels(all, signal)).map(kept);
+			const rows = await discoverClaudeModels(all, signal);
+			const models = rows.map(kept);
+			const offRows = Object.fromEntries(
+				rows.flatMap((row) =>
+					typeof row.supportsThinkingOff === "boolean" ? [[row.value, row.supportsThinkingOff] as const] : [],
+				),
+			);
 			await self.tx(async (tx) => {
 				const draft = await tx.draft(found);
+				const offDraft = await tx.draft(thinkingOff);
 				draft.models = models;
 				draft.at = epochOf(Date.now());
+				offDraft.rows = offRows;
 			}, BACKGROUND_CONTEXT);
 			return true;
 		};
@@ -347,7 +371,9 @@ function serveCli(host: FacetHost<PiRoamPrincipal>): void {
 			status: self.derive([found], ([{ status }]) => status),
 			rows: modelRows(
 				self,
-				self.derive([found, known], ([now, ready]): ModelInfo[] => (ready ? offered(now).map(modelInfo) : [])),
+				self.derive([found, known, thinkingOff], ([now, ready, off]): ModelInfo[] =>
+					ready ? offered({ models: withThinkingOff(now.models, off.rows) }).map(modelInfo) : [],
+				),
 			),
 			refreshedAt: self.derive(
 				[found],
@@ -358,7 +384,9 @@ function serveCli(host: FacetHost<PiRoamPrincipal>): void {
 			usage,
 			definition: async ({ model }) => {
 				await anthropicReady.promise;
-				const definition = offered(found.value).find(({ id }) => id === model);
+				const definition = offered({
+					models: withThinkingOff(found.value.models, thinkingOff.value.rows),
+				}).find(({ id }) => id === model);
 				return definition === undefined ? null : modelDefinition(definition);
 			},
 			check: async (_args, ctx) => {

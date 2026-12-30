@@ -52,7 +52,15 @@ const MODELS = [
 		...EFFORT,
 	},
 	{ value: "opus", resolvedModel: "claude-opus-5-6", displayName: "Opus 5.6", description: "Opus 5.6", ...EFFORT },
-	{ value: "haiku", resolvedModel: "claude-haiku-5-5", displayName: "Haiku 5.5", description: "Haiku 5.5", ...EFFORT },
+	{ value: "haiku", resolvedModel: "claude-haiku-5-5", displayName: "Haiku 5.5", description: "Haiku 5.5", ...EFFORT, supportsThinkingOff: false },
+	{
+		value: "claude-sonnet-5",
+		resolvedModel: "claude-sonnet-5",
+		displayName: "Sonnet 5",
+		description: "Most efficient for simpler tasks",
+		...EFFORT,
+		supportsThinkingOff: true,
+	},
 ];
 
 if (kind === "version") {
