@@ -2,10 +2,24 @@ import * as http from "node:http";
 import * as https from "node:https";
 import { randomBytes } from "node:crypto";
 import type { AddressInfo } from "node:net";
+import { proxyAgent } from "./env.ts";
 import type { AnthropicStreamEvent, NativeMessage } from "./native-types.ts";
 
 function copy<T>(value: T): T {
   return structuredClone(value);
+}
+
+/**
+ * A finished call's input, `{}` where its text is no JSON object: cut off by the token limit, or malformed. That is an
+ * answer, not a failed request. Pi reads the same text itself (`EventTranslator`) and says what was wrong with it.
+ */
+function toolInput(raw: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
 }
 
 export class AnthropicCapture {
@@ -105,8 +119,7 @@ export class AnthropicCapture {
       case "content_block_stop": {
         const block = this.blockAt(event.index);
         if (block?.type === "tool_use" && this.argumentsByIndex.has(event.index)) {
-          const raw = this.argumentsByIndex.get(event.index) ?? "";
-          block.input = raw.trim() ? (JSON.parse(raw) as Record<string, unknown>) : {};
+          block.input = toolInput(this.argumentsByIndex.get(event.index) ?? "");
           this.argumentsByIndex.delete(event.index);
         }
         break;
@@ -119,7 +132,7 @@ export class AnthropicCapture {
         }
         break;
       case "message_stop":
-        this.complete = !!this.message?.stop_reason && this.argumentsByIndex.size === 0;
+        this.complete = !!this.message?.stop_reason;
         break;
       case "error": {
         const { type, message } = event.error ?? {};
@@ -207,6 +220,8 @@ export class TurnRelay {
   upstreamFailed = false;
   errorBody = Buffer.alloc(0);
   requestBody?: Buffer;
+  /** When Anthropic last sent anything, its pings included (`performance.now()`); 0: not yet. */
+  lastActivity = 0;
 
   private readonly upstream: URL;
   private readonly prefix = `/turn/${randomBytes(32).toString("base64url")}`;
@@ -222,6 +237,7 @@ export class TurnRelay {
   private requestBetas: string[] = [];
 
   private readonly timeoutMs: number;
+  private readonly env: Record<string, string | undefined>;
 
   constructor(
     upstream = "https://api.anthropic.com",
@@ -229,8 +245,11 @@ export class TurnRelay {
     onEvent?: (event: AnthropicStreamEvent) => void,
     transformRequest?: (body: Buffer) => Buffer,
     requestBetas: string[] = [],
+    /** Whose proxy settings the request to Anthropic follows. */
+    env: Record<string, string | undefined> = {},
   ) {
     this.timeoutMs = timeoutMs;
+    this.env = env;
     this.upstream = new URL(upstream);
     const loopback = ["127.0.0.1", "::1", "localhost"].includes(this.upstream.hostname);
     if (
@@ -303,12 +322,14 @@ export class TurnRelay {
     return this.baseUrl;
   }
 
+  /** What Anthropic said was wrong, after its error's type, by which Pi tells a request that is too large. */
   errorText(): string {
     if (this.capture.error) return this.capture.error;
     const text = this.errorBody.toString("utf8");
     try {
-      const payload = JSON.parse(text) as { error?: { message?: unknown } };
-      return typeof payload.error?.message === "string" ? payload.error.message : text;
+      const { error } = JSON.parse(text) as { error?: { type?: unknown; message?: unknown } };
+      if (typeof error?.message !== "string") return text;
+      return typeof error.type === "string" ? `${error.type}: ${error.message}` : error.message;
     } catch {
       return text;
     }
@@ -388,7 +409,10 @@ export class TurnRelay {
       }
 
       const pathPrefix = this.upstream.pathname.replace(/\/$/u, "");
-      const transport = this.upstream.protocol === "https:" ? https : http;
+      const secure = this.upstream.protocol === "https:";
+      const transport = secure ? https : http;
+      // Only through a proxy's tunnel, which doesn't show it the login: plain HTTP goes to a loopback fixture alone.
+      const agent = secure ? proxyAgent(this.env) : undefined;
       let upstreamResponse: http.IncomingMessage;
       for (let attempt = 0; ; attempt += 1) {
         const req = transport.request({
@@ -398,6 +422,7 @@ export class TurnRelay {
           method: "POST",
           path: `${pathPrefix}/v1/messages${requestUrl.search}`,
           headers,
+          agent,
           timeout: this.timeoutMs,
         });
         upstreamRequest = req;
@@ -427,6 +452,7 @@ export class TurnRelay {
         }
       }
       this.sockets.add(upstreamResponse);
+      this.lastActivity = performance.now();
       this.status = upstreamResponse.statusCode;
       this.requestId =
         String(upstreamResponse.headers["request-id"] ?? upstreamResponse.headers["x-request-id"] ?? "") || undefined;
@@ -439,6 +465,7 @@ export class TurnRelay {
       response.writeHead(upstreamResponse.statusCode ?? 502, responseHeaders);
 
       for await (const rawChunk of upstreamResponse) {
+        this.lastActivity = performance.now();
         const chunk = Buffer.isBuffer(rawChunk) ? rawChunk : Buffer.from(rawChunk);
         if (this.status === 200) this.capture.feed(chunk);
         else if (this.errorBody.length < 65_536) {

@@ -6,8 +6,8 @@ import { delimiter, extname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { spawn, type ChildProcess } from "node:child_process";
 import { emptyFolder, runFolder } from "../folders.ts";
-import { usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
-import { deleteEnvKey, envFlagEnabled, envValue } from "./env.ts";
+import { planLimitError, usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
+import { bypassProxyForLoopback, deleteEnvKey, envFlagEnabled, envValue } from "./env.ts";
 import { INERT_MCP } from "./inert-mcp.ts";
 import type { DiscoveredClaudeModel, EffortLevel } from "./model-catalog.ts";
 import {
@@ -564,7 +564,15 @@ class AsyncQueue<T> {
     for (const waiter of this.waiters.splice(0)) waiter({ value: undefined, done: true });
   }
 
-  async next(signal: AbortSignal | undefined, timeoutMs: number): Promise<T | undefined> {
+  /**
+   * The next value, waited for until `timeoutMs` passed without one, nor any sign of life elsewhere: `lastActivity` is when
+   * the last was (`performance.now()`).
+   */
+  async next(
+    signal: AbortSignal | undefined,
+    timeoutMs: number,
+    lastActivity: () => number = () => 0,
+  ): Promise<T | undefined> {
     if (this.values.length) return this.values.shift();
     if (this.ended) {
       if (this.failure) throw this.failure;
@@ -589,7 +597,13 @@ class AsyncQueue<T> {
           else resolve(item.done ? undefined : item.value);
         });
       const onAbort = () => finish(() => reject(signal?.reason ?? new Error("Claude Code request aborted")));
-      const timer = setTimeout(() => finish(() => reject(new Error("Claude Code stream timed out"))), timeoutMs);
+      const since = performance.now();
+      const check = () => {
+        const left = Math.max(since, lastActivity()) + timeoutMs - performance.now();
+        if (left > 0) timer = setTimeout(check, Math.ceil(left));
+        else finish(() => reject(new Error("Claude Code stream timed out")));
+      };
+      let timer = setTimeout(check, timeoutMs);
       this.waiters.push(waiter);
       signal?.addEventListener("abort", onAbort, { once: true });
     });
@@ -635,6 +649,7 @@ function processEnvironment(
     CLAUDE_CODE_TOTAL_TOKENS_REMINDER: "off",
     DISABLE_ERROR_REPORTING: "1",
   });
+  bypassProxyForLoopback(env);
   // These flags also disable the feature flags that unlock Claude Code's served
   // model catalog. Discovery inherits the user's choices instead of forcing them;
   // conversation workers remain isolated from nonessential traffic.
@@ -1364,7 +1379,8 @@ class ClaudeProcess {
         writeFile(inertMcpPath, INERT_MCP, "utf8"),
       ]);
 
-      relay = new TurnRelay(input.upstreamUrl ?? "https://api.anthropic.com", plan.timeoutMs);
+      const upstream = input.upstreamUrl ?? "https://api.anthropic.com";
+      relay = new TurnRelay(upstream, plan.timeoutMs, undefined, undefined, [], plan.env);
       const env = { ...plan.env, ANTHROPIC_BASE_URL: await relay.start() };
       const mcp = {
         mcpServers: {
@@ -1575,7 +1591,8 @@ class ClaudeProcess {
       }
 
       for (;;) {
-        const event = await this.queue.next(input.signal, this.timeoutMs);
+        // Anthropic's pings don't show in the command's output: an answer that is long in coming is no stuck process.
+        const event = await this.queue.next(input.signal, this.timeoutMs, () => this.relay.lastActivity);
         if (!event) throw await this.exitError("Claude Code exited before completing its response");
         if (event.type === "assistant") {
           const error = nativeErrorText(event);
@@ -1609,6 +1626,11 @@ class ClaudeProcess {
           if (this.relay.denied) detail += `, native retries denied ${this.relay.denied}`;
           const upstreamError = this.relay.errorText();
           if (upstreamError) detail += `, upstream said: ${upstreamError.slice(0, 500)}`;
+          if (this.relay.status === 429 && rateLimit?.status === "rejected") {
+            throw planLimitError(rateLimit, upstreamError.slice(0, 500));
+          }
+          // By its size in bytes, whoever refused it: Pi compacts on this code, which a gateway's own page lacks.
+          if (this.relay.status === 413) throw new Error(`Claude Code request_too_large (${detail})`);
           // Claude Code's native retries are off, so Pi's retry classifier is the
           // only retry left. Word transient failures so it recognizes them.
           if (this.relay.status === 200 && !this.relay.capture.complete && !upstreamError) {
@@ -1637,7 +1659,10 @@ class ClaudeProcess {
       }
 
       // Native error assistants are not collected; report their text instead of "Incomplete".
-      if (!message && nativeError) throw new Error(`Claude Code API error: ${nativeError}`);
+      if (!message && nativeError) {
+        if (rateLimit?.status === "rejected") throw planLimitError(rateLimit, nativeError);
+        throw new Error(`Claude Code API error: ${nativeError}`);
+      }
       if (!message || !sawMessageStop || !result) {
         // Worded for pi-ai's retry classifier ("ended without").
         throw new Error("Incomplete Claude Code response: stream ended without assistant, message_stop and one result");

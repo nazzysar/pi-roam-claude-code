@@ -37,6 +37,41 @@ export function usageCreditsChargeError(info: RateLimitInfo): Error {
   );
 }
 
+const LIMIT_NAMES: Record<string, string> = { five_hour: "5-hour limit", seven_day: "weekly limit" };
+
+/** "Dec 30, 14:30 UTC (in 2 h 30 min)" for the command's timestamp, in seconds or milliseconds. */
+function resetTime(resetsAt: unknown, now: number): string | undefined {
+  if (typeof resetsAt !== "number" || !Number.isFinite(resetsAt) || resetsAt <= 0) return undefined;
+  const at = resetsAt >= 1e12 ? resetsAt : resetsAt * 1000;
+  const minutes = Math.ceil((at - now) / 60_000);
+  if (minutes <= 0) return undefined;
+  const [days, hours] = [Math.floor(minutes / 1440), Math.floor((minutes % 1440) / 60)];
+  const left = days ? `${days} d ${hours} h` : hours ? `${hours} h ${minutes % 60} min` : `${minutes} min`;
+  const time = new Date(at).toLocaleString("en-US", {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+    timeZoneName: "short",
+  });
+  return `${time} (in ${left})`;
+}
+
+/**
+ * The error for a request refused because a limit of the plan is used up, as Claude Code confirmed (`rejected`). It starts
+ * over after hours, so it is worded for Pi's retry classifier not to try again ("quota exceeded"). A 429 without that is
+ * a passing one, and is retried.
+ */
+export function planLimitError(info: RateLimitInfo, detail: string, now = Date.now()): Error {
+  const name = info.rateLimitType ? (LIMIT_NAMES[info.rateLimitType] ?? info.rateLimitType) : "usage limit";
+  const reset = resetTime(info.resetsAt, now);
+  return new Error(
+    `Claude Code: plan quota exceeded, your ${name} is used up. ` +
+      `${reset ? `It resets ${reset}; until then, choose another model.` : "Choose another model until it resets."}${detail ? ` Original error: ${detail}` : ""}`,
+  );
+}
+
 /** Rewrite an Anthropic usage-credit rejection into an actionable, non-retryable error. */
 export function describeUsageCreditsRejection(message: string): string | undefined {
   if (!USAGE_CREDITS_REJECTION.test(message)) return undefined;

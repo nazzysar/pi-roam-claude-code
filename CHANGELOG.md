@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.3]
+
+- Fixed tool calls cut off by the token limit, or with malformed arguments, being retried as network failures. A cut-off answer now ends as `length`; malformed arguments reach Pi as `argumentsError`, and the model is told. Neither call runs with the part that arrived.
+- Fixed large tool calls blocking the session's worker: arguments are read once as they stream in, not again from the start with every piece.
+- Fixed requests refused for their size (HTTP 413) not triggering Pi's compaction.
+- Fixed a used-up plan limit being retried. When Claude Code confirms the limit, the turn ends with the limit's name and reset time; other 429 answers are still retried.
+- Fixed quiet but healthy answers timing out: anything Anthropic sends, its pings included, now restarts the timeout. A silent API or a stuck `claude` process still ends after it.
+- Fixed requests failing behind a proxy (`HTTP_PROXY`, `HTTPS_PROXY`): `claude` reaches the relay directly, also where `NO_PROXY` is set to other hosts, and the relay's own request to Anthropic goes through the proxy's tunnel.
+- Error messages name Anthropic's error type.
+
 ## [0.2.2]
 
 - Fixed 0.2.1 dropping saved thinking in sessions begun on an older version: Claude Code's own reminders in the middle of a long tool run (such as to report progress) were left out, which invalidated all thinking signed after them. They now stay before answers from versions that sent them; newer answers record what was sent before them.

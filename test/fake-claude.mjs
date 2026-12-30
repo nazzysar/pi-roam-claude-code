@@ -258,6 +258,16 @@ async function relayed() {
 		}),
 	});
 	turns++;
+	const limit = response.headers.get("anthropic-ratelimit-unified-status");
+	if (limit !== null) {
+		const resetsAt = Number(response.headers.get("anthropic-ratelimit-unified-reset"));
+		say({ type: "rate_limit_event", rate_limit_info: { status: limit, rateLimitType: "five_hour", resetsAt } });
+	}
+	// The whole answer came, but the command never says so.
+	if (process.env.FAKE_CLAUDE_RELAY === "stuck") {
+		await response.text();
+		await new Promise((resolve) => setTimeout(resolve, 600_000));
+	}
 	const events = (await response.text())
 		.split("\n\n")
 		.flatMap((each) => (each.startsWith("data: ") ? [JSON.parse(each.slice(6))] : []));

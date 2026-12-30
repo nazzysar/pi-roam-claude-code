@@ -6,14 +6,13 @@ import {
   getCurrentTools,
   getInitialSystemMessage,
   getSystemMessageText,
-  parseStreamingJson,
   type AssistantMessage,
   type AssistantMessageEventStream,
   type Model,
   type SimpleStreamOptions,
   type StopReason,
-  type ThinkingContent,
   type ToolCall,
+  ToolCallArgumentsStream,
   type TranscriptContext,
 } from "@earendil-works/pi-roam/v1/worker";
 import { describeUsageCreditsRejection, type RateLimitInfo } from "./billing.ts";
@@ -39,23 +38,6 @@ import {
   requestedEffort,
   TOOL_PREFIX,
 } from "./transcript.ts";
-
-interface IndexedText {
-  type: "text";
-  text: string;
-  nativeIndex: number;
-}
-
-interface IndexedThinking extends ThinkingContent {
-  nativeIndex: number;
-}
-
-interface IndexedToolCall extends ToolCall {
-  nativeIndex: number;
-  partialJson: string;
-}
-
-type IndexedBlock = IndexedText | IndexedThinking | IndexedToolCall;
 
 function emptyUsage(): AssistantMessage["usage"] {
   return {
@@ -100,16 +82,6 @@ function mapStopReason(
       };
     default:
       return { stopReason: "error", errorMessage: `Unhandled Claude Code stop reason: ${reason ?? "missing"}` };
-  }
-}
-
-function parseArguments(raw: string, fallback: ToolCall["arguments"]): ToolCall["arguments"] {
-  if (!raw.trim()) return fallback;
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as ToolCall["arguments"]) : fallback;
-  } catch {
-    return fallback;
   }
 }
 
@@ -184,6 +156,8 @@ function nativeContent(content: NativeContentBlock[], piNames: Map<string, strin
 
 class EventTranslator {
   private readonly nativeToContent = new Map<number, number>();
+  /** The arguments of the calls still streaming in, by native index: never on the blocks, which partials show. */
+  private readonly openArguments = new Map<number, ToolCallArgumentsStream>();
   private sawContentEvent = false;
 
   private readonly model: Model<any>;
@@ -238,6 +212,9 @@ class EventTranslator {
     initialSystemMessages?: unknown[],
     precedingSystemMessages?: Record<string, unknown>[],
   ): void {
+    // A call that never ended has the arguments that came: an answer cut off inside it.
+    for (const nativeIndex of [...this.openArguments.keys()]) this.stopBlock(nativeIndex);
+    this.adoptArguments(message);
     const authoritative = nativeContent(message.content, this.piNames);
     // Replayed under the name the request offers, so the history never shows a bare name working.
     for (const block of message.content) {
@@ -271,20 +248,33 @@ class EventTranslator {
     }
   }
 
+  /**
+   * Gives `message`'s calls the arguments read as they streamed in, which is what Pi keeps: repaired where they could be,
+   * none where they were cut off or malformed. The replay data then holds the same.
+   */
+  private adoptArguments(message: NativeMessage): void {
+    const streamed = new Map(
+      this.output.content.flatMap((block) => (block.type === "toolCall" ? [[block.id, block.arguments] as const] : [])),
+    );
+    for (const block of message.content) {
+      const own = block?.type === "tool_use" ? streamed.get(block.id) : undefined;
+      if (block?.type === "tool_use" && own !== undefined) block.input = own as Record<string, unknown>;
+    }
+  }
+
   private startBlock(nativeIndex: number, native: NativeContentBlock): void {
     this.sawContentEvent = true;
     const contentIndex = this.output.content.length;
     this.nativeToContent.set(nativeIndex, contentIndex);
     if (native.type === "text") {
-      this.output.content.push({ type: "text", text: native.text ?? "", nativeIndex } as IndexedText);
+      this.output.content.push({ type: "text", text: native.text ?? "" });
       this.stream.push({ type: "text_start", contentIndex, partial: this.output });
     } else if (native.type === "thinking") {
       this.output.content.push({
         type: "thinking",
         thinking: native.thinking ?? "",
         thinkingSignature: native.signature,
-        nativeIndex,
-      } as IndexedThinking);
+      });
       this.stream.push({ type: "thinking_start", contentIndex, partial: this.output });
     } else if (native.type === "redacted_thinking") {
       this.output.content.push({
@@ -292,8 +282,7 @@ class EventTranslator {
         thinking: "[Reasoning redacted]",
         thinkingSignature: native.data,
         redacted: true,
-        nativeIndex,
-      } as IndexedThinking);
+      });
       this.stream.push({ type: "thinking_start", contentIndex, partial: this.output });
     } else if (native.type === "tool_use") {
       this.output.content.push({
@@ -301,9 +290,8 @@ class EventTranslator {
         id: native.id,
         name: piToolName(native.name, this.piNames),
         arguments: (native.input ?? {}) as ToolCall["arguments"],
-        nativeIndex,
-        partialJson: "",
-      } as IndexedToolCall);
+      });
+      this.openArguments.set(nativeIndex, new ToolCallArgumentsStream());
       this.stream.push({ type: "toolcall_start", contentIndex, partial: this.output });
     }
   }
@@ -314,7 +302,7 @@ class EventTranslator {
   ): void {
     const contentIndex = this.nativeToContent.get(nativeIndex);
     if (contentIndex === undefined) return;
-    const block = this.output.content[contentIndex] as IndexedBlock | undefined;
+    const block = this.output.content[contentIndex];
     if (!block) return;
 
     if (delta.type === "text_delta" && block.type === "text") {
@@ -326,9 +314,10 @@ class EventTranslator {
     } else if (delta.type === "signature_delta" && block.type === "thinking") {
       block.thinkingSignature = (block.thinkingSignature ?? "") + delta.signature;
     } else if (delta.type === "input_json_delta" && block.type === "toolCall") {
-      block.partialJson += delta.partial_json;
-      // Partial arguments while the call streams in, as pi-ai's own providers give them.
-      block.arguments = parseStreamingJson(block.partialJson);
+      const open = this.openArguments.get(nativeIndex);
+      if (!open) return;
+      // Partial arguments while the call streams in, as pi-ai's own providers give them. Each piece is read once.
+      block.arguments = open.append(delta.partial_json);
       this.stream.push({ type: "toolcall_delta", contentIndex, delta: delta.partial_json, partial: this.output });
     }
   }
@@ -336,16 +325,17 @@ class EventTranslator {
   private stopBlock(nativeIndex: number): void {
     const contentIndex = this.nativeToContent.get(nativeIndex);
     if (contentIndex === undefined) return;
-    const block = this.output.content[contentIndex] as IndexedBlock | undefined;
+    const block = this.output.content[contentIndex];
     if (!block) return;
-    delete (block as Partial<IndexedBlock>).nativeIndex;
     if (block.type === "text") {
       this.stream.push({ type: "text_end", contentIndex, content: block.text, partial: this.output });
     } else if (block.type === "thinking") {
       this.stream.push({ type: "thinking_end", contentIndex, content: block.thinking, partial: this.output });
     } else {
-      block.arguments = parseArguments(block.partialJson, block.arguments);
-      delete (block as Partial<IndexedToolCall>).partialJson;
+      const open = this.openArguments.get(nativeIndex);
+      this.openArguments.delete(nativeIndex);
+      // Whole or not at all: arguments cut off or malformed are none, with `argumentsError`, and never run as they came.
+      if (open?.text.trim()) Object.assign(block, open.finish());
       this.stream.push({ type: "toolcall_end", contentIndex, toolCall: block, partial: this.output });
     }
   }
@@ -485,10 +475,6 @@ export function streamClaudeCode(
     } catch (error) {
       output.stopReason = options?.signal?.aborted ? "aborted" : "error";
       output.errorMessage = normalizeError(error);
-      for (const block of output.content) {
-        delete (block as Partial<IndexedBlock>).nativeIndex;
-        delete (block as Partial<IndexedToolCall>).partialJson;
-      }
       stream.push({ type: "error", reason: output.stopReason, error: output });
       stream.end();
     }
