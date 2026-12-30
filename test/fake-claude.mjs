@@ -238,7 +238,7 @@ function withEnvironment(messages) {
 	const date = process.env.FAKE_CLAUDE_DATE;
 	if (date === undefined) return messages;
 	const text = (text) => [{ type: "text", text }];
-	const environment = { role: "system", content: text(`# Environment\n - Primary working directory: ${process.cwd()}\n - Is a git repository: false\n - Platform: linux\n\nToday's date is 2026-12-29.`), output_config: { effort: "medium" } };
+	const environment = { role: "system", content: text(`# Environment\n - Primary working directory: ${process.cwd()}\n - Is a git repository: false\n - Platform: linux\n - Shell: bash\n - OS Version: Linux 6.12.122+deb13-cloud-amd64\n\nToday's date is 2026-12-29.`), output_config: { effort: "medium" } };
 	const reminder = { role: "system", content: text(`Today's date is ${date}.`) };
 	// A hint of one request only, as the command gives some models after tool results.
 	const hint = messages.at(-1).content.some(({ type }) => type === "tool_result")

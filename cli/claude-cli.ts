@@ -1139,14 +1139,15 @@ function effortInForce(messages: NativeRequestMessage[], topLevel: string | unde
   return inForce;
 }
 
-const RUN_FOLDER_LINE = /^[ \t]*(?:- )?(?:(?:Primary )?working directory|Is a git repository|Is directory a git repo): .*(?:\n|$)/gimu;
+const RUN_ENVIRONMENT_LINE =
+  /^[ \t]*(?:- )?(?:(?:Primary )?working directory|Is a git repository|Is directory a git repo|Platform|Shell|OS Version): .*(?:\n|$)|^[ \t]*(?:- )?You have been invoked in the following environment:[ \t]*(?:\n|$)/gimu;
 
 /**
- * Without the lines on the folder the command runs in: an empty one of the plugin's (`emptyFolder`), not the one the
- * agent works in, which Pi tells the model itself.
+ * Without the lines on the environment the command runs in: an empty folder of the plugin's (`emptyFolder`) and this
+ * machine's platform, shell and OS, not the agent's, which Pi tells the model itself.
  */
-function withoutRunFolder(message: NativeRequestMessage): NativeRequestMessage {
-  const cleaned = (text: string) => text.replace(RUN_FOLDER_LINE, "");
+function withoutRunEnvironment(message: NativeRequestMessage): NativeRequestMessage {
+  const cleaned = (text: string) => text.replace(RUN_ENVIRONMENT_LINE, "");
   if (typeof message.content === "string") return { ...message, content: cleaned(message.content) };
   if (!Array.isArray(message.content)) return message;
   const content = message.content.map((block) =>
@@ -1181,8 +1182,8 @@ export interface RewriteOptions {
   carriedSystemMessages?: CarriedSystemMessages;
   effort?: EffortLevel;
   effortMarkers?: boolean;
-  /** The command runs in a folder of the plugin's own, which the model isn't told of. */
-  hidesFolder?: boolean;
+  /** The command runs in a folder of the plugin's own on this machine, which the model isn't told of. */
+  hidesEnvironment?: boolean;
   /** Whether to mark what Anthropic is to cache; so unless `false`. */
   cache?: boolean;
   onRebuild?: (reason: string) => void;
@@ -1242,8 +1243,8 @@ export function rewriteInitialRequest(
   const fromCommand = messages!.some((message) => message.output_config !== undefined);
   const leadingEnd = leadingSystemEnd(messages!);
   let leading = messages!.slice(1, leadingEnd);
-  // Only where a history starts: one that was told the folder goes on with it, for the thinking signed after it.
-  if (options.hidesFolder) leading = leading.map(withoutRunFolder);
+  // Only where a history starts: one that was told the environment goes on with it, for the thinking signed after it.
+  if (options.hidesEnvironment) leading = leading.map(withoutRunEnvironment);
   // Effort can't be marked while thinking is off.
   const thinks = effort !== undefined && payload.thinking?.type !== "disabled";
   const carriesEffort = (initialSystemMessages as NativeRequestMessage[] | undefined)?.some(
@@ -1643,7 +1644,7 @@ class ClaudeProcess {
           carriedSystemMessages: input.carriedSystemMessages,
           effort: input.effort,
           effortMarkers: input.effortMarkers,
-          hidesFolder: input.cwd === undefined,
+          hidesEnvironment: input.cwd === undefined,
           cache: input.cache,
           // A warm process is refused: a fresh one, which replays Pi's history, is tried first.
           onRebuild: continuation ? undefined : (reason) => (rebuilt = reason),

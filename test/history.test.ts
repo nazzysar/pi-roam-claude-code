@@ -57,8 +57,8 @@ describe("the folder the command runs in", () => {
 		history.push(await api.ask(history, says("ok"), DATED), user("two"));
 		await api.ask(history, says("ok"), DATED);
 		for (const body of api.bodies) {
-			assert.doesNotMatch(JSON.stringify(body), /working directory|git repository/);
-			assert.match(environmentOf(body), /Platform: linux.*Today's date/);
+			assert.doesNotMatch(JSON.stringify(body), /working directory|git repository|Platform:|Shell:|OS Version:/);
+			assert.match(environmentOf(body), /# Environment.*Today's date/);
 		}
 		assert.equal(environmentOf(api.bodies[1]!), environmentOf(api.bodies[0]!));
 	});
