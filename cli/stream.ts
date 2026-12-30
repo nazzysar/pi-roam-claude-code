@@ -36,6 +36,7 @@ import {
   prepareNativeTranscript,
   prepareTools,
   requestedEffort,
+  sendsErrorImages,
   TOOL_PREFIX,
   usesLegacyTools,
 } from "./transcript.ts";
@@ -213,6 +214,7 @@ class EventTranslator {
     initialSystemMessages?: unknown[],
     precedingSystemMessages?: Record<string, unknown>[],
     legacyTools = false,
+    errorImages = false,
   ): void {
     // A call that never ended has the arguments that came: an answer cut off inside it.
     for (const nativeIndex of [...this.openArguments.keys()]) this.stopBlock(nativeIndex);
@@ -237,7 +239,7 @@ class EventTranslator {
     this.output.errorMessage = mapped.errorMessage;
     this.output.diagnostics = [
       ...(this.output.diagnostics ?? []),
-      makeReplayDiagnostic(message, this.output, initialSystemMessages, precedingSystemMessages, legacyTools) as never,
+      makeReplayDiagnostic(message, this.output, initialSystemMessages, precedingSystemMessages, legacyTools, errorImages) as never,
     ];
     const transformations = message.input_transformations;
     if (Array.isArray(transformations) && transformations.length > 0) {
@@ -414,6 +416,7 @@ export function streamClaudeCode(
         : getCurrentSystemPrompt(transcript.messages);
       const tools = getCurrentTools(transcript.messages);
       const frames = prepareFrames(transcript.messages);
+      const errorImages = sendsErrorImages(transcript.messages);
       const initialSystemMessages = getInitialSystemMessages(transcript.messages);
       const preparedTools = prepareTools(tools, legacyTools);
       const extraBody = buildExtraBody(
@@ -468,6 +471,7 @@ export function streamClaudeCode(
         response.initialSystemMessages,
         response.precedingSystemMessages,
         legacyTools,
+        errorImages,
       );
       output.providerThinkingLevel = response.effort;
       output.diagnostics = [

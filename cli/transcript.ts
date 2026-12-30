@@ -82,6 +82,8 @@ interface SlimCarrier extends CarriedSystem {
   content?: NativeContentBlock[];
   /** The request described its tools as versions before 0.3.0 did (`usesLegacyTools`). */
   legacyTools?: true;
+  /** The tool results right before this answer went out with images from their error results. */
+  errorImages?: true;
 }
 
 type ReplayCarrier = FullCarrier | SlimCarrier;
@@ -295,10 +297,29 @@ function userContent(content: string | (TextContent | ImageContent)[]): unknown[
     );
 }
 
-function toolResultContent(message: ToolResultMessage): string | unknown[] {
+const ERROR_TOOL_IMAGE_PLACEHOLDER = "(image attached after the tool results)";
+
+/** An error result's text with its images replaced, as pi-ai sends it: one placeholder per run of images. */
+function errorResultText(content: ToolResultMessage["content"]): string {
+  const parts: string[] = [];
+  let previousWasPlaceholder = false;
+  for (const block of content) {
+    if (block.type === "image") {
+      if (!previousWasPlaceholder) parts.push(ERROR_TOOL_IMAGE_PLACEHOLDER);
+      previousWasPlaceholder = true;
+      continue;
+    }
+    parts.push(block.text);
+    previousWasPlaceholder = block.text === ERROR_TOOL_IMAGE_PLACEHOLDER;
+  }
+  return sanitizeSurrogates(parts.join("\n"));
+}
+
+function toolResultContent(message: ToolResultMessage, sendErrorImages: boolean): string | unknown[] {
   const hasImages = message.content.some((block) => block.type === "image");
   // Claude Code flattens an error tool result to one text string and drops its
   // images, so Pi's blocks would no longer line up with the request it sends.
+  if (message.isError && hasImages && sendErrorImages) return errorResultText(message.content);
   if (!hasImages || message.isError) {
     return sanitizeSurrogates(
       message.content
@@ -310,6 +331,15 @@ function toolResultContent(message: ToolResultMessage): string | unknown[] {
   return message.content.map((block) =>
     block.type === "text" ? { type: "text", text: sanitizeSurrogates(block.text) } : imageBlock(block),
   );
+}
+
+/** The caption and images pi-ai puts after all tool results for an error result with images. */
+function errorImagesBlocks(message: ToolResultMessage): unknown[] {
+  const images = message.content.filter((block): block is ImageContent => block.type === "image");
+  return [
+    { type: "text", text: `Images from the error result of tool call ${message.toolCallId} (${message.toolName}):` },
+    ...images.map(imageBlock),
+  ];
 }
 
 function canonicalAssistantContent(message: AssistantMessage): NativeContentBlock[] {
@@ -366,43 +396,92 @@ function nativeAssistantContent(message: AssistantMessage): NativeContentBlock[]
   return canonicalAssistantContent(message);
 }
 
+function hasErrorImages(message: ToolResultMessage): boolean {
+  return message.isError && message.content.some((block) => block.type === "image");
+}
+
+/**
+ * Whether the results before `from` go out with the images of failed ones: as the next answer sent had them. One of an
+ * earlier version was signed without them, and its carrier doesn't say so; without a carrier nothing was signed.
+ */
+function nextAnswerSendsErrorImages(messages: Message[], from: number): boolean {
+  for (let index = from; index < messages.length; index++) {
+    const message = messages[index]!;
+    if (message.role !== "assistant") continue;
+    if (message.stopReason === "error" || message.stopReason === "aborted") continue;
+    if (assistantContent(message).length === 0) continue;
+    const carrier = replayCarrier(message);
+    return !carrier || (carrier.version === 2 && carrier.errorImages === true);
+  }
+  return true;
+}
+
+/** Whether the final user frame of `messages` sends images from an error tool result. */
+export function sendsErrorImages(messages: Message[]): boolean {
+  let start = 0;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]!;
+    if (message.role === "assistant" && assistantContent(message).length > 0) {
+      start = index + 1;
+      break;
+    }
+  }
+  return messages.slice(start).some((message) => message.role === "toolResult" && hasErrorImages(message));
+}
+
 export function prepareFrames(messages: Message[]): NativeFrame[] {
   const frames: NativeFrame[] = [];
-
-  for (const message of messages) {
-    if (message.role === "system") continue;
-
-    let role: "user" | "assistant";
-    let blocks: unknown[];
-    let model: string | undefined;
-
-    if (message.role === "user") {
-      role = "user";
-      blocks = userContent(message.content);
-    } else if (message.role === "assistant") {
-      role = "assistant";
-      blocks = assistantContent(message);
-      // Claude Code strips signed thinking from replayed turns whose model it can't confirm.
-      // Prefer the model that answered: aliases like "default" can't be confirmed and may move.
-      model = message.responseModel ?? message.model;
-    } else {
-      role = "user";
-      blocks = [
-        {
-          type: "tool_result",
-          tool_use_id: message.toolCallId,
-          content: toolResultContent(message),
-          is_error: message.isError,
-        },
-      ];
-    }
-
-    if (blocks.length === 0) continue;
+  const append = (role: "user" | "assistant", blocks: unknown[], model?: string) => {
+    if (blocks.length === 0) return;
     const previous = frames.at(-1);
     if (role === "user" && previous?.type === "user") {
       previous.message.content.push(...blocks);
     } else {
       frames.push({ type: role, message: { role, content: blocks, ...(model && { model }) } });
+    }
+  };
+
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index]!;
+    if (message.role === "system") continue;
+
+    if (message.role === "user") {
+      append("user", userContent(message.content));
+    } else if (message.role === "assistant") {
+      // Claude Code strips signed thinking from replayed turns whose model it can't confirm.
+      // Prefer the model that answered: aliases like "default" can't be confirmed and may move.
+      append("assistant", assistantContent(message), message.responseModel ?? message.model);
+    } else {
+      // Consecutive tool results of a turn share one user frame; error-result images
+      // follow all of them, before any user text that follows in the same frame.
+      const results: ToolResultMessage[] = [];
+      let end = index;
+      while (end < messages.length) {
+        const next = messages[end]!;
+        if (next.role === "system") {
+          end += 1;
+          continue;
+        }
+        if (next.role !== "toolResult") break;
+        results.push(next);
+        end += 1;
+      }
+      const sendErrorImages = results.some(hasErrorImages) && nextAnswerSendsErrorImages(messages, end);
+      const blocks: unknown[] = [];
+      const errorImages: unknown[] = [];
+      for (const result of results) {
+        blocks.push({
+          type: "tool_result",
+          tool_use_id: result.toolCallId,
+          content: toolResultContent(result, sendErrorImages),
+          is_error: result.isError,
+        });
+        if (sendErrorImages && hasErrorImages(result)) {
+          errorImages.push(...errorImagesBlocks(result));
+        }
+      }
+      append("user", [...blocks, ...errorImages]);
+      index = end - 1;
     }
   }
 
@@ -652,6 +731,7 @@ export function makeReplayDiagnostic(
   initialSystemMessages?: unknown[],
   precedingSystemMessages?: Record<string, unknown>[],
   legacyTools = false,
+  errorImages = false,
 ) {
   const content = message.content.filter(Boolean);
   const made = canonicalAssistantContent(output);
@@ -668,6 +748,7 @@ export function makeReplayDiagnostic(
         ...(same ? {} : { content: clone(content) }),
         ...(fields.length ? { extra: fields } : {}),
         ...(legacyTools ? { legacyTools } : {}),
+        ...(errorImages ? { errorImages: true } : {}),
         ...(initialSystemMessages ? { initialSystemMessages: clone(initialSystemMessages) } : {}),
         ...(precedingSystemMessages ? { precedingSystemMessages: clone(precedingSystemMessages) } : {}),
       },
