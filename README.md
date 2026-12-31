@@ -21,7 +21,7 @@ Whoever may write to agents that have this provider uses the login of the `claud
    pi-roam plugin check .
    pi-roam plugin install "$PWD"
    ```
-3. In Pi Roam, open **Settings** for the workspace (or Global) where sessions should use it, choose **New here**, then **Claude Code**.
+3. In Pi Roam, open **Settings** for the workspace (or Global) where sessions should use it, choose **New here**, then **Model Provider**, then **Claude Code**.
 4. Select a model under **Claude Code** in a session.
 
 The provider's Settings show login status, subscription plan, plan limit usage bars, check time, and CLI version (never account email or CLI stdout/stderr). Admins with the `inspect` permission also see the resolved executable path. Choose **Refresh models** after signing in or out; otherwise the CLI is checked at startup and every four hours.
