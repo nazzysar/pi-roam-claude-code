@@ -6,6 +6,8 @@ This is an unofficial community plugin, not affiliated with Anthropic or Earendi
 
 Whoever may write to agents that have this provider uses the login of the `claude` command on the Pi's machine.
 
+**Upgrading from `nazzysar.claude-code`:** Pi Roam treats `roamtools.claude-code` as a new plugin. Recreate the model provider in the same workspace and reselect its models. Existing provider settings and stored readings do not migrate. Your CLI login is unchanged.
+
 ## Setup
 
 1. Install [Claude Code](https://code.claude.com/docs) on the machine running Pi Roam and sign in with `claude auth login`.
@@ -26,7 +28,7 @@ Whoever may write to agents that have this provider uses the login of the `claud
 
 The provider's Settings show login status, subscription plan, plan limit usage bars, check time, and CLI version (never account email or CLI stdout/stderr). Admins with the `inspect` permission also see the resolved executable path. Choose **Refresh models** after signing in or out; otherwise the CLI is checked at startup and every four hours.
 
-Owners may also inspect `nazzysar.claude-code.machine` (`ClaudeMachine`) before creating any provider thing to check whether the `claude` command is installed, logged in, and how many models it exposes.
+Owners may also inspect `roamtools.claude-code.machine` (`ClaudeMachine`) before creating any provider thing to check whether the `claude` command is installed, logged in, and how many models it exposes.
 
 ## How it works
 

@@ -14,7 +14,7 @@ modelProviderCases("Claude Code", async (t) => {
 	const before = { ...process.env };
 	Object.assign(process.env, { PI_CLAUDE_CODE_COMMAND: FAKE_CLAUDE, FAKE_CLAUDE: folder });
 	const root = new URL("..", import.meta.url).pathname;
-	const server = await kindServer({ name: "nazzysar.claude-code", root, server: claudeServer }, ClaudeModels, BACKGROUND_CONTEXT);
+	const server = await kindServer({ name: "roamtools.claude-code", root, server: claudeServer }, ClaudeModels, BACKGROUND_CONTEXT);
 	t.after(async () => {
 		await server.close();
 		process.env = before;

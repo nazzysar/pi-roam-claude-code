@@ -591,8 +591,8 @@ describe("usage reporting & folders", () => {
 	});
 
 	it("exports contract identifiers, safe rowOf(), and message translations", () => {
-		assert.equal(ClaudeModels.name, "nazzysar.claude-code.models");
-		assert.equal(ClaudeMachine.name, "nazzysar.claude-code.machine");
+		assert.equal(ClaudeModels.name, "roamtools.claude-code.models");
+		assert.equal(ClaudeMachine.name, "roamtools.claude-code.machine");
 
 		const plainModel = BUILTIN_FIXTURES[0]!;
 		assert.equal(rowOf(plainModel), undefined);

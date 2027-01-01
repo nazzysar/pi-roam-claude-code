@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.4.0]
+
+- Rename `nazzysar.claude-code` to `roamtools.claude-code`. Existing installations must recreate their model provider.
+
 ## [0.3.2]
 
 - Restore Claude Code plan limits in `roamtools.usage`.
