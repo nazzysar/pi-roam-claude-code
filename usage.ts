@@ -95,8 +95,8 @@ function reportedAgo(at: number, now: number): string {
 }
 
 /**
- * Format Claude Code's CLI status and latest usage reading for the optional `nazzysar.usage`
- * popover (`nazzysar.usage.providers` v1). Returns `null` when logged in on per-request API
+ * Format Claude Code's CLI status and latest usage reading for the optional `roamtools.usage`
+ * popover (`roamtools.usage.providers` v1). Returns `null` when logged in on per-request API
  * billing with no plan limits to display.
  */
 export function usageMeterReport(

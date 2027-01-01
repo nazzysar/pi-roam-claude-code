@@ -69,14 +69,14 @@ export const UsageSnapshot = claudePlugin.remote("usage-snapshot", {
 	methods: { read: method(obj({}), obj({ status: CliStatus, usage: UsageReading })) },
 });
 
-/** Optional contribution contract for `nazzysar.usage`'s `providers` registry (v1); inert when absent. */
+/** Optional contribution contract for `roamtools.usage`'s `providers` registry (v1); inert when absent. */
 export type UsageMeterContribution = {
 	readonly kind: string;
 	readonly name: string;
 	readonly read: (ctx: Context) => Promise<UsageMeterReport | null> | UsageMeterReport | null;
 };
 
-export const UsageMeterProviders = plugin("nazzysar.usage").registry<
+export const UsageMeterProviders = plugin("roamtools.usage").registry<
 	readonly UsageMeterContribution[],
 	unknown
 >("providers", { version: 1 });

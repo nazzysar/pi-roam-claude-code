@@ -11,7 +11,7 @@ Whoever may write to agents that have this provider uses the login of the `claud
 1. Install [Claude Code](https://code.claude.com/docs) on the machine running Pi Roam and sign in with `claude auth login`.
 2. Install this plugin (Pi Roam 1.12 or later):
    ```sh
-   pi-roam plugin install git:github.com/nazzysar/pi-roam-claude-code@v0.3.1
+   pi-roam plugin install git:github.com/nazzysar/pi-roam-claude-code
    ```
    Or from a checkout, to change it yourself:
    ```sh
@@ -52,8 +52,8 @@ Owners may also inspect `nazzysar.claude-code.machine` (`ClaudeMachine`) before 
 
 ## Extension points
 
-- Implements `pi.providers.model-provider` (`ClaudeModels`), so Pi Roam's native model picker, session harness, and third-party provider UI plugins (such as `nazzysar.model-visibility`) work without custom integration.
-- Contributes normalized 5-hour and weekly plan limits to `nazzysar.usage`'s optional `nazzysar.usage.providers` (v1) registry on both server (Global providers) and worker (session-scoped providers). Inert when `nazzysar.usage` is not installed.
+- Implements `pi.providers.model-provider` (`ClaudeModels`), so Pi Roam's native model picker, session harness, and third-party provider UI plugins (such as `roamtools.model-visibility`) work without custom integration.
+- Contributes normalized 5-hour and weekly plan limits to `roamtools.usage`'s optional `roamtools.usage.providers` (v1) registry on both server (Global providers) and worker (session-scoped providers). Inert when `roamtools.usage` is not installed.
 - Runs Pi's request hooks. `beforeProviderRequest` gets the request body as it goes to Anthropic (Claude Code's own fields included, such as the account's id in `metadata`) and may return another one; `betas` in it are sent in the header.
 - Exposes `ClaudeModels` (`cli`, `usage`, `about`, `command`) and `ClaudeMachine` in `./contract` (`contract.ts`) for other plugins to read status or usage readings.
 

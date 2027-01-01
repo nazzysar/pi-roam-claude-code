@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.2]
+
+- Restore Claude Code plan limits in `roamtools.usage`.
+
 ## [0.3.1]
 
 - Fixed long answers being cut off early. Requests ask for the model's own output limit, as Pi's Anthropic adapter does, instead of Claude Code's lower default (32,000 of 64,000 tokens on Haiku 4.5; 64,000 of 128,000 on Fable 5 and 5.1, Opus 4.6 to 5, and Sonnet 5). Near a full context window the limit is halved until it fits, so that it rarely changes and started processes stay usable.
